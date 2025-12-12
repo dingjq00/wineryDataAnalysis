@@ -1,0 +1,7 @@
+Reading file: data/raw/车间异常处理统计.xlsx
+Sheet 2 loaded: 316 rows
+Sheet 3 loaded: 1749 rows
+Total combined rows: 2065
+Columns before rename: ['车间', '预警等级', '工艺', '预警参数', '预警内容', '预警时间', '处理完毕时间', '处理时长(min)', '责任人', '处理人', '处理时间', '处理内容']
+Columns after rename: ['workshop', 'alert_level', '工艺', '预警参数', '预警内容', '预警时间', '处理完毕时间', '处理时长(min)', 'responsible_person', 'handled_by', 'handle_time', '处理内容']
+Error processing file: 'start_time'
