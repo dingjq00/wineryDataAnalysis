@@ -439,3 +439,283 @@ def clear_all_alerts(db_url):
     except Exception as e:
         print(f"Error clearing data: {e}")
         return -1
+
+# --- Pit Inspection Management ---
+
+def get_pit_data(db_url, workshop=None, team=None, pit_no=None, type_val=None, layer=None, start_date=None, end_date=None, limit=10000, offset=0):
+    """
+    Fetch filtered Pit Inspection data.
+    """
+    engine = create_engine(db_url)
+    
+    query_str = "SELECT * FROM pit_inspection WHERE 1=1"
+    params = {}
+    
+    if workshop and workshop != "全部":
+        if isinstance(workshop, (list, tuple)):
+            if len(workshop) > 0:
+                query_str += " AND workshop IN :workshop"
+                params['workshop'] = tuple(workshop)
+        else:
+            query_str += " AND workshop = :workshop"
+            params['workshop'] = workshop
+    
+    if team and team != "全部":
+        query_str += " AND team = :team"
+        params['team'] = team
+        
+    if pit_no and pit_no != "全部":
+        query_str += " AND pit_no = :pit_no"
+        params['pit_no'] = pit_no
+        
+    if type_val and type_val != "全部":
+        query_str += " AND type = :type"
+        params['type'] = type_val
+        
+    if layer and layer != "全部":
+        query_str += " AND layer = :layer"
+        params['layer'] = layer
+        
+    if start_date:
+        query_str += " AND inspect_date >= :start_date"
+        params['start_date'] = start_date
+        
+    if end_date:
+        query_str += " AND inspect_date <= :end_date"
+        params['end_date'] = end_date
+        
+    query_str += " ORDER BY inspect_date DESC"
+    
+    if limit is not None:
+        query_str += " LIMIT :limit"
+        params['limit'] = limit
+    
+    if offset > 0:
+        query_str += " OFFSET :offset"
+        params['offset'] = offset
+    
+    try:
+        df = pd.read_sql(text(query_str), engine, params=params)
+        return df
+    except Exception as e:
+        print(f"Error fetching pit data: {e}")
+        return pd.DataFrame()
+
+def get_pit_data_count(db_url, workshop=None, team=None, pit_no=None, type_val=None, layer=None, start_date=None, end_date=None):
+    """
+    Get total count of Pit Inspection data matching filters.
+    """
+    engine = create_engine(db_url)
+    
+    query_str = "SELECT COUNT(*) FROM pit_inspection WHERE 1=1"
+    params = {}
+    
+    if workshop and workshop != "全部":
+        if isinstance(workshop, (list, tuple)):
+            if len(workshop) > 0:
+                query_str += " AND workshop IN :workshop"
+                params['workshop'] = tuple(workshop)
+        else:
+            query_str += " AND workshop = :workshop"
+            params['workshop'] = workshop
+    
+    if team and team != "全部":
+        query_str += " AND team = :team"
+        params['team'] = team
+        
+    if pit_no and pit_no != "全部":
+        query_str += " AND pit_no = :pit_no"
+        params['pit_no'] = pit_no
+        
+    if type_val and type_val != "全部":
+        query_str += " AND type = :type"
+        params['type'] = type_val
+        
+    if layer and layer != "全部":
+        query_str += " AND layer = :layer"
+        params['layer'] = layer
+        
+    if start_date:
+        query_str += " AND inspect_date >= :start_date"
+        params['start_date'] = start_date
+        
+    if end_date:
+        query_str += " AND inspect_date <= :end_date"
+        params['end_date'] = end_date
+        
+    try:
+        with engine.connect() as conn:
+            return conn.execute(text(query_str), params).scalar()
+    except Exception as e:
+        print(f"Error fetching pit data count: {e}")
+        return 0
+
+def update_pit_data(db_url, row_id, data_dict):
+    """
+    Update a single pit inspection record by ID.
+    data_dict contains {column: new_value}.
+    """
+    engine = create_engine(db_url)
+    
+    # Construct SET clause dynamically
+    set_clause = ", ".join([f"{k} = :{k}" for k in data_dict.keys()])
+    sql = text(f"UPDATE pit_inspection SET {set_clause} WHERE id = :id")
+    
+    params = data_dict.copy()
+    params['id'] = int(row_id)
+    
+    try:
+        with engine.begin() as conn:
+            result = conn.execute(sql, params=params)
+            return result.rowcount
+    except Exception as e:
+        print(f"Error updating pit data: {e}")
+        return -1
+
+def delete_pit_data(db_url, ids):
+    """
+    Delete pit inspection records by list of IDs.
+    """
+    if not ids:
+        return 0
+        
+    engine = create_engine(db_url)
+    sql = text("DELETE FROM pit_inspection WHERE id IN :ids")
+    
+    try:
+        with engine.begin() as conn:
+            conn.execute(sql, params={"ids": tuple(ids)})
+            return len(ids)
+    except Exception as e:
+        print(f"Error deleting pit data: {e}")
+        return -1
+
+def get_unique_pit_values(db_url, column):
+    """Get unique values for filters"""
+    engine = create_engine(db_url)
+    try:
+        query = text(f"SELECT DISTINCT {column} FROM pit_inspection ORDER BY {column}")
+        with engine.connect() as conn:
+             result = conn.execute(query)
+             return [row[0] for row in result if row[0] is not None]
+    except:
+        return []
+
+# --- Quality / Tasting Inspection Management ---
+
+def get_quality_data(db_url, workshop=None, rank=None, sample_id=None, start_date=None, end_date=None, limit=5000):
+    """
+    Fetch filtered Quality Inspection data.
+    """
+    engine = create_engine(db_url)
+    
+    query_str = "SELECT * FROM quality_inspection WHERE 1=1"
+    params = {}
+    
+    if workshop and workshop != "全部":
+        if isinstance(workshop, (list, tuple)):
+             if len(workshop) > 0 and "全部" not in workshop:
+                query_str += " AND workshop IN :workshop"
+                params['workshop'] = tuple(workshop)
+        else:
+            query_str += " AND workshop = :workshop"
+            params['workshop'] = workshop
+        
+    if rank and rank != "全部":
+        if isinstance(rank, (list, tuple)):
+            if len(rank) > 0 and "全部" not in rank:
+                query_str += " AND rank IN :rank"
+                params['rank'] = tuple(rank)
+        else:
+            query_str += " AND rank = :rank"
+            params['rank'] = rank
+        
+    if sample_id:
+        query_str += " AND sample_id ILIKE :sample_id"
+        params['sample_id'] = f"%{sample_id}%"
+        
+    if start_date:
+        query_str += " AND inspect_date >= :start_date"
+        params['start_date'] = start_date
+        
+    if end_date:
+        query_str += " AND inspect_date <= :end_date"
+        params['end_date'] = end_date
+        
+    query_str += " ORDER BY inspect_date DESC NULLS LAST, created_at DESC LIMIT :limit"
+    params['limit'] = limit
+    
+    try:
+        df = pd.read_sql(text(query_str), engine, params=params)
+        return df
+    except Exception as e:
+        print(f"Error fetching quality data: {e}")
+        return pd.DataFrame()
+
+def delete_quality_data(db_url, ids):
+    """
+    Delete quality inspection records by list of IDs.
+    """
+    if not ids:
+        return 0
+        
+    engine = create_engine(db_url)
+    sql = text("DELETE FROM quality_inspection WHERE id IN :ids")
+    
+    try:
+        with engine.begin() as conn:
+            conn.execute(sql, params={"ids": tuple(ids)})
+            return len(ids)
+    except Exception as e:
+        print(f"Error deleting quality data: {e}")
+        return -1
+
+def delete_zero_quality_data(db_url):
+    """
+    Delete records where ALL chemical indicators are 0 or NULL.
+    """
+    engine = create_engine(db_url)
+    # Check all 11 indicators
+    cols = [
+        'methanol', 'ethyl_acetate', 'n_propanol', 'sec_butanol', 'isobutanol',
+        'n_butanol', 'ethyl_butyrate', 'isoamyl_alcohol', 'ethyl_lactate',
+        'ethyl_hexanoate', 'cyclamate'
+    ]
+    # Condition: All are 0 or NULL
+    conditions = [f"({c} IS NULL OR {c} = 0)" for c in cols]
+    where_clause = " AND ".join(conditions)
+    
+    sql = text(f"DELETE FROM quality_inspection WHERE {where_clause}")
+    
+    try:
+        with engine.begin() as conn:
+            result = conn.execute(sql)
+            return result.rowcount
+    except Exception as e:
+        print(f"Error deleting zero data: {e}")
+        return -1
+
+def get_unique_quality_values(db_url, column):
+    """Get unique values for quality filters"""
+    engine = create_engine(db_url)
+    try:
+        query = text(f"SELECT DISTINCT {column} FROM quality_inspection ORDER BY {column}")
+        with engine.connect() as conn:
+             result = conn.execute(query)
+             return [row[0] for row in result if row[0] is not None]
+    except:
+        return []
+
+def get_all_quality_comments(db_url):
+    """
+    Fetch all non-null comments from quality_inspection table.
+    """
+    engine = create_engine(db_url)
+    try:
+        query = text("SELECT comments FROM quality_inspection WHERE comments IS NOT NULL AND comments != ''")
+        with engine.connect() as conn:
+             result = conn.execute(query)
+             return [row[0] for row in result]
+    except Exception as e:
+        print(f"Error fetching comments: {e}")
+        return []

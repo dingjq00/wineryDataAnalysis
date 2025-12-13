@@ -21,41 +21,53 @@ elif selection == "上传数据":
     
     st.write("## 数据上传中心")
     
-    upload_type = st.sidebar.selectbox("选择数据类型", ["报警数据", "生产数据 (开发中)", "质量数据 (开发中)"])
+    upload_type = st.selectbox("选择数据类型", ["报警数据", "窖池检验数据", "质量检验数据(品评)"])
     
-    if upload_type == "报警数据":
-        st.subheader("上传报警详情数据")
-        st.caption("请上传包含报警详细的标准 Excel 文件。")
+    st.subheader(f"上传{upload_type}")
+    uploaded_file = st.file_uploader("只支持 Excel 文件 (.xlsx)", type=['xlsx'], key="main_uploader")
+    
+    if uploaded_file and st.button("处理并加载到数据库", key="btn_main_load"):
+        save_path = os.path.join("data/raw", uploaded_file.name)
+        # Ensure dir exists
+        os.makedirs("data/raw", exist_ok=True)
         
-        uploaded_file = st.file_uploader("选择Excel文件", type=['xlsx'], key="alert_uploader")
+        with open(save_path, "wb") as f:
+            f.write(uploaded_file.getbuffer())
+        st.success(f"文件已保存至 {save_path}")
         
-        if uploaded_file is not None:
-            save_path = os.path.join("data/raw", uploaded_file.name)
+        try:
+            db_url = "postgresql://admin:password@localhost:5433/winery_db"
             
-            # Save file
-            with open(save_path, "wb") as f:
-                f.write(uploaded_file.getbuffer())
-            st.success(f"文件已保存至 {save_path}")
-            
-            if st.button("处理并加载到数据库", key="btn_load_alert"):
-                try:
-                    # Use a default DB URL for now (Docker specific)
-                    db_url = "postgresql://admin:password@localhost:5433/winery_db"
+            with st.spinner("正在处理数据..."):
+                if upload_type == "报警数据":
+                    count = load_alert_details_from_excel(save_path, db_url)
+                    st.success(f"成功加载 {count} 条报警记录！")
                     
-                    with st.spinner("正在加载数据到数据库..."):
-                        count = load_alert_details_from_excel(save_path, db_url)
+                elif upload_type == "窖池检验数据":
+                    from src.data.ingest_pit_data import load_pit_inspection_from_excel
+                    count = load_pit_inspection_from_excel(save_path, db_url)
+                    st.success(f"成功加载 {count} 条窖池检验记录 (宽表模式)！")
                     
-                    st.success(f"成功加载 {count} 条记录到 'alert_details' 表！")
+                elif upload_type == "质量检验数据(品评)":
+                    from src.data.ingest_quality_data import load_quality_from_excel
+                    count = load_quality_from_excel(save_path, db_url)
+                    st.success(f"成功加载 {count} 条品评/质量检验记录！")
                     
-                except Exception as e:
-                    st.error(f"加载数据出错: {e}")
-                    
-    else:
-        st.info(f"{upload_type} 功能正在开发中，敬请期待。")
+        except Exception as e:
+            st.error(f"处理失败: {e}")
 
 elif selection == "数据分析":
     st.sidebar.markdown("---")
-    analysis_type = st.sidebar.radio("分析类型", ["报警详情分析", "车间报警画像", "多车间对比分析", "多车间报警统计分析", "敬请期待..."], index=3)
+    
+    # Initialize Specs Table (Ensure exists)
+    try:
+        from src.data.specs import init_specs_table
+        db_url = "postgresql://admin:password@localhost:5433/winery_db" # Ensure scope or redefine
+        init_specs_table(db_url)
+    except Exception as e:
+        print(f"Init specs failed: {e}")
+
+    analysis_type = st.sidebar.radio("分析类型", ["报警详情分析", "车间报警画像", "多车间对比分析", "多车间报警统计分析", "窖池入池分析", "窖池出池分析", "质量数据分析", "窖池数据管理", "质量数据管理", "检验标准管理", "敬请期待..."], index=6)
     
     db_url = "postgresql://admin:password@localhost:5433/winery_db"
     
@@ -152,6 +164,2304 @@ elif selection == "数据分析":
                 
             except Exception as e:
                 st.error(f"加载数据出错: {e}")
+
+        try:
+            workshops = get_unique_values(db_url, "workshop")
+        except:
+            workshops = []
+            
+    elif analysis_type == "窖池数据管理":
+        from src.data.query import get_pit_data, update_pit_data, delete_pit_data, get_unique_pit_values, get_pit_data_count
+        import datetime
+        import math
+        
+        st.write("## 窖池数据管理 (查询/编辑/删除)")
+        
+        db_url = "postgresql://admin:password@localhost:5433/winery_db"
+        
+        # --- Filters ---
+        st.sidebar.markdown("### 筛选条件")
+        try:
+            workshops = ["全部"] + get_unique_pit_values(db_url, "workshop")
+            teams = ["全部"] + get_unique_pit_values(db_url, "team")
+            types = ["全部"] + get_unique_pit_values(db_url, "type")
+        except:
+            workshops, teams, types = ["全部"], ["全部"], ["全部"]
+            
+        sel_ws = st.sidebar.selectbox("车间", workshops, key="pm_ws")
+        sel_team = st.sidebar.selectbox("班组", teams, key="pm_team")
+        sel_type = st.sidebar.selectbox("类型", types, key="pm_type")
+        
+        search_pit = st.sidebar.text_input("搜索窖号 (模糊)", key="pm_pit")
+        
+        today = datetime.date.today()
+        # Default show recent 30 days info for management to avoid overload
+        start_date = st.sidebar.date_input("开始日期", today - datetime.timedelta(days=30), key="pm_start")
+        end_date = st.sidebar.date_input("结束日期", today, key="pm_end")
+        
+        # Pagination Settings
+        PAGE_SIZE = 1000
+        
+        # Query
+        if st.sidebar.button("查询", key="pm_query"):
+            st.session_state['pm_run_query'] = True
+            st.session_state['pm_page'] = 1 # Reset to page 1 on new query
+            
+        if st.session_state.get('pm_run_query', True): # Run by default on load or after query
+            # Filter logic
+            pit_val = search_pit if search_pit else None
+            
+            # 1. Get Total Count
+            with st.spinner("正在查询总数..."):
+                total_count = get_pit_data_count(
+                    db_url,
+                    workshop=sel_ws,
+                    team=sel_team,
+                    type_val=sel_type,
+                    pit_no=pit_val,
+                    start_date=start_date,
+                    end_date=end_date
+                )
+            
+            if total_count == 0:
+                 st.info("未找到符合条件的记录。")
+            else:
+                total_pages = math.ceil(total_count / PAGE_SIZE)
+                
+                # Check page in session
+                current_page = st.session_state.get('pm_page', 1)
+                if current_page > total_pages: current_page = total_pages
+                if current_page < 1: current_page = 1
+                
+                # Pagination Controls
+                c_pg1, c_pg2 = st.columns([2, 2])
+                with c_pg1:
+                    st.write(f"共找到 **{total_count}** 条记录，共 **{total_pages}** 页")
+                with c_pg2:
+                    if total_pages > 1:
+                        st.session_state['pm_page'] = st.number_input(
+                            "页码", 
+                            min_value=1, 
+                            max_value=total_pages, 
+                            value=current_page, 
+                            step=1,
+                            key="pm_page_input"
+                        )
+                    else:
+                        st.session_state['pm_page'] = 1
+                
+                # Update current_page from input
+                current_page = st.session_state['pm_page']
+                offset = (current_page - 1) * PAGE_SIZE
+                
+                # 2. Get Paginated Data
+                df = get_pit_data(
+                    db_url,
+                    workshop=sel_ws,
+                    team=sel_team,
+                    type_val=sel_type,
+                    pit_no=pit_val, 
+                    start_date=start_date,
+                    end_date=end_date,
+                    limit=PAGE_SIZE,
+                    offset=offset
+                )
+                
+                st.caption(f"当前显示第 {offset+1} - {min(offset+len(df), total_count)} 条记录")
+                
+                # Formatting for display/edit
+            
+            # Formatting for display/edit
+            # Translate columns
+            col_map = {
+                "workshop": "车间",
+                "team": "班组",
+                "pit_no": "窖号",
+                "layer": "层次",
+                "type": "类型",
+                "total_acidity": "酸度",
+                "starch": "淀粉",
+                "moisture": "水分",
+                "sugar": "糖分",
+                "alcohol": "酒精度",
+                "inspect_date": "检验日期",
+                "created_at": "录入时间"
+            }
+            # We want to edit 'id' to delete? No, id is hidden usually.
+            
+            # Editable Dataframe
+            # We can use st.data_editor to allow quick edits?
+            # Supporting full CRUD is complex visually.
+            # Let's do similar to Alert Management: Selection -> Delete.
+            
+            # Rename for display
+            df_display = df.rename(columns=col_map)
+            
+            # Configure columns
+            column_config = {
+                "检验日期": st.column_config.DateColumn("检验日期", format="YYYY-MM-DD"),
+                "录入时间": st.column_config.DatetimeColumn("录入时间", format="YYYY-MM-DD HH:mm"),
+                "酸度": st.column_config.NumberColumn("酸度", format="%.2f"),
+                "淀粉": st.column_config.NumberColumn("淀粉", format="%.1f%%"),
+                "水分": st.column_config.NumberColumn("水分", format="%.1f%%"),
+            }
+            
+            event = st.dataframe(
+                df_display,
+                use_container_width=True,
+                hide_index=True,
+                column_config=column_config,
+                on_select="rerun",
+                selection_mode="multi-row"
+            )
+            
+            selected_rows = event.selection.get("rows")
+            
+            if selected_rows:
+                st.divider()
+                st.error(f"已选择 {len(selected_rows)} 条记录")
+                
+                if st.button("🗑️ 删除选中记录", type="primary", key="btn_pit_del"):
+                    # Map back to IDs
+                    # We need the original IDs. df and df_display have same index order if not sorted by user in UI?
+                    # Streamlit df sorting in UI doesn't affect the returned selection index usually (it's 0-based index of provided df).
+                    # So we can use df.iloc[selected_rows].
+                    ids_to_del = df.iloc[selected_rows]['id'].tolist()
+                    
+                    if ids_to_del:
+                        with st.spinner("正在删除..."):
+                            res = delete_pit_data(db_url, ids_to_del)
+                        if res >= 0:
+                            st.success(f"成功删除 {res} 条记录")
+                            st.rerun()
+                        else:
+                            st.error("删除失败")
+    elif analysis_type == "窖池入池分析":
+        from src.data.query import get_pit_data, get_unique_pit_values
+        import plotly.express as px
+        import plotly.graph_objects as go
+        import datetime
+        import pandas as pd
+        
+        st.write("## 窖池入池数据统计分析")
+        
+        # --- Filters ---
+        st.sidebar.markdown("### 筛选条件")
+        try:
+            workshops = ["全部"] + get_unique_pit_values(db_url, "workshop")
+            teams = ["全部"] + get_unique_pit_values(db_url, "team")
+        except:
+            workshops, teams = ["全部"], ["全部"]
+            
+        sel_ws = st.sidebar.selectbox("车间", workshops, key="pe_ws")
+        sel_team = st.sidebar.selectbox("班组", teams, key="pe_team")
+        
+        today = datetime.date.today()
+        # Default last 60 days to see trends
+        start_date = st.sidebar.date_input("开始日期", today - datetime.timedelta(days=60), key="pe_start")
+        end_date = st.sidebar.date_input("结束日期", today, key="pe_end")
+        
+            # --- Data Fetching ---
+        with st.spinner("正在加载入池数据..."):
+            df = get_pit_data(
+                db_url,
+                workshop=sel_ws,
+                team=sel_team,
+                type_val="入池", # Hardcode to Entry
+                start_date=start_date,
+                end_date=end_date,
+                limit=None # Fetch all data
+            )
+            
+            # --- Global Data Cleaning for Analysis ---
+            # User Request: Filter out acidity < 1 or > 5, moisture > 80
+            if not df.empty:
+                df['total_acidity'] = pd.to_numeric(df['total_acidity'], errors='coerce')
+                df['moisture'] = pd.to_numeric(df['moisture'], errors='coerce')
+                
+                original_count = len(df)
+                
+                # Filter Conditions
+                cond_acid = (df['total_acidity'] >= 1) & (df['total_acidity'] <= 5)
+                cond_moist = (df['moisture'] <= 80)
+                
+                df = df[cond_acid & cond_moist]
+                
+                filtered_count = len(df)
+                if original_count != filtered_count:
+                    st.toast(f"已自动过滤 {original_count - filtered_count} 条异常数据 (酸度<1 或 >5, 水分>80)", icon="🧹")
+            
+        if df.empty:
+            st.warning("未查询到符合条件的入池数据。请调整筛选条件。")
+        else:
+            st.write(f"共分析 **{len(df)}** 条入池记录")
+            
+            # --- 1. Key Metrics Cards ---
+            st.subheader("1. 关键指标概览 (平均值)")
+            
+            avg_acidity = df['total_acidity'].mean()
+            avg_starch = df['starch'].mean()
+            avg_moisture = df['moisture'].mean()
+            
+            k1, k2, k3 = st.columns(3)
+            k1.metric("平均酸度", f"{avg_acidity:.2f}", help="所有筛选数据的平均酸度")
+            k2.metric("平均淀粉", f"{avg_starch:.2f}%")
+            k3.metric("平均含水率", f"{avg_moisture:.2f}%")
+            
+            st.divider()
+            
+            st.divider()
+            
+            # --- Common Workshop Selection for Comparison ---
+            st.subheader("多车间对比设置 (Trend & Radar)")
+            # Remove "全部" for multiselect options
+            avail_ws_compare = [w for w in workshops if w != "全部"]
+            # Default to global selection if valid, else top 2
+            def_ws = [sel_ws] if sel_ws in avail_ws_compare else avail_ws_compare[:2] if len(avail_ws_compare)>=2 else avail_ws_compare
+            
+            selected_compare_ws = st.multiselect("选择要对比的车间", avail_ws_compare, default=def_ws, key="pe_compare_ws")
+            
+            if not selected_compare_ws:
+                 st.info("请选择至少一个车间进行对比分析。")
+            else:
+                # --- 2. Trend Analysis (Multi-Workshop) ---
+                st.subheader("2. 每日平均指标趋势 (按车间对比)")
+                
+                # Fetch data for selected workshops
+                trend_df_multi = get_pit_data(
+                    db_url,
+                    workshop=selected_compare_ws,
+                    type_val="入池",
+                    start_date=start_date,
+                    end_date=end_date,
+                    limit=None # Fetch all data
+                )
+                
+                if not trend_df_multi.empty:
+                    # Cleanup
+                    trend_df_multi['total_acidity'] = pd.to_numeric(trend_df_multi['total_acidity'], errors='coerce')
+                    # Filter Acidity < 1.0 (Consistent with global logic)
+                    trend_df_multi = trend_df_multi[trend_df_multi['total_acidity'] >= 1]
+                    trend_df_multi[['starch', 'moisture']] = trend_df_multi[['starch', 'moisture']].apply(pd.to_numeric, errors='coerce')
+                    
+                    # Group by Date and Workshop
+                    daily_grp = trend_df_multi.groupby(['inspect_date', 'workshop'])[['total_acidity', 'starch', 'moisture']].mean().reset_index()
+                    daily_grp = daily_grp.sort_values('inspect_date')
+                    
+                    # 3 separate charts
+                    
+                    # A. Acidity
+                    st.markdown("**2.1 酸度 (Acidity)**")
+                    fig_a = px.line(
+                        daily_grp, x='inspect_date', y='total_acidity', color='workshop',
+                        title="各车间酸度日均值趋势", markers=True
+                    )
+                    fig_a.update_layout(height=350, xaxis_title="检测日期", yaxis_title="酸度")
+                    st.plotly_chart(fig_a, use_container_width=True)
+                    
+                    # B. Starch
+                    st.markdown("**2.2 淀粉 (Starch)**")
+                    fig_s = px.line(
+                        daily_grp, x='inspect_date', y='starch', color='workshop',
+                        title="各车间淀粉日均值趋势", markers=True
+                    )
+                    fig_s.update_layout(height=350, xaxis_title="检测日期", yaxis_title="淀粉 (%)")
+                    st.plotly_chart(fig_s, use_container_width=True)
+                    
+                    # C. Moisture
+                    st.markdown("**2.3 含水率 (Moisture)**")
+                    fig_m = px.line(
+                        daily_grp, x='inspect_date', y='moisture', color='workshop',
+                        title="各车间水分日均值趋势", markers=True
+                    )
+                    fig_m.update_layout(height=350, xaxis_title="检测日期", yaxis_title="水分 (%)")
+                    st.plotly_chart(fig_m, use_container_width=True)
+                    
+                else:
+                    st.warning("所选车间在指定日期范围内无有效数据。")
+            
+                st.divider()
+                
+                # --- 3. Radar Chart Analysis (Renumbered from 4) ---
+                st.subheader("3. 入池检验参数的中位数雷达图")
+                st.caption("展示各车间在酸度、淀粉、含水率方面的相对表现 (中位数统计 + 动态归一化)。")
+                
+                # Use the SAME selected workshops
+                radar_df = df[df['workshop'].isin(selected_compare_ws)]
+                
+                # Metrics (Pit Entry)
+                metrics = ['total_acidity', 'starch', 'moisture']
+                metric_names = ['酸度', '淀粉', '含水率']
+                
+                # Coerce numeric
+                for m in metrics:
+                    # Work on a slice of df to calculate global max scope
+                    df[m] = pd.to_numeric(df[m], errors='coerce').fillna(0.0)
+                    radar_df[m] = df.loc[radar_df.index, m] # Sync logic
+                
+                # Calculate MEDIAN for selected workshops
+                radar_stats = radar_df.groupby('workshop')[metrics].median().reset_index()
+                
+                # Calculate Global Max (Median) across ALL workshops in the current query (df)
+                # This ensures consistent scale even if we change selection of workshops to view
+                all_ws_stats = df.groupby('workshop')[metrics].median()
+                global_max = all_ws_stats.max()
+                global_max = global_max.replace(0, 1) # Safety
+                
+                if not radar_stats.empty:
+                    # Layout: 4 charts per row as requested
+                    rows = list(radar_stats.iterrows())
+                    cols_per_row = 4
+                    
+                    for i in range(0, len(rows), cols_per_row):
+                        cols = st.columns(cols_per_row)
+                        for j in range(cols_per_row):
+                            if i + j < len(rows):
+                                idx, row = rows[i+j]
+                                with cols[j]:
+                                    ws_name = row['workshop']
+                                    
+                                    # Normalize for Plotting
+                                    r_vals = [row[m] / global_max[m] for m in metrics]
+                                    r_vals += [r_vals[0]]
+                                    
+                                    theta_vals = metric_names + [metric_names[0]]
+                                    
+                                    # Real values for hover & display
+                                    real_vals = [row[m] for m in metrics]
+                                    real_vals += [real_vals[0]]
+                                    
+                                    # --- Display Key Metrics ---
+                                    # Display in a clean, centered markdown line or mini columns
+                                    m_acid = f"{row['total_acidity']:.2f}"
+                                    m_starch = f"{row['starch']:.2f}%"
+                                    m_moist = f"{row['moisture']:.2f}%"
+                                    
+                                    st.markdown(f"""
+                                    <div style="text-align: center; margin-bottom: 5px; font-size: 0.9em; color: #555;">
+                                        <b>酸度</b>: {m_acid} &nbsp;|&nbsp; 
+                                        <b>淀粉</b>: {m_starch} &nbsp;|&nbsp; 
+                                        <b>含水率</b>: {m_moist}
+                                    </div>
+                                    """, unsafe_allow_html=True)
+                                    
+                                    fig = go.Figure()
+                                    fig.add_trace(go.Scatterpolar(
+                                        r=r_vals,
+                                        theta=theta_vals,
+                                        fill='toself',
+                                        name=ws_name,
+                                        line_color='#636EFA' if j==0 else '#EF553B',
+                                        hovertemplate="%{theta}: <b>%{customdata:.2f}</b><br>相对强度: %{r:.2f}",
+                                        customdata=real_vals
+                                    ))
+                                    
+                                    fig.update_layout(
+                                        polar=dict(
+                                            radialaxis=dict(
+                                                visible=True,
+                                                range=[0, 1.0] # Fixed range since we normalized against global max
+                                            )
+                                        ),
+                                        title=dict(text=f"{ws_name} (中位数)", x=0.5),
+                                        showlegend=False,
+                                        height=350,
+                                        margin=dict(t=50, b=30, l=40, r=40)
+                                    )
+                                    st.plotly_chart(fig, use_container_width=True)
+                    
+                    st.caption("注：采用 **中位数** 统计。图表坐标轴统一归一化（以当前选中车间中的最大值为基准），方便直观对比各车间图形饱满度。")
+                    
+                    st.divider()
+                    st.markdown("#### 📊 车间入池主要指标对比表 (中位数)")
+                    
+                    # Sort workshops by custom order
+                    def ws_sort_key(ws_name):
+                        # Define the order priority (partial match logic)
+                        order_list = [
+                            "三车间", "四车间", "五车间", "六车间", 
+                            "十车间东", "十车间西", 
+                            "十一车间", "十二车间", "十三车间"
+                        ]
+                        
+                        for idx, keyword in enumerate(order_list):
+                            if keyword in ws_name:
+                                return idx + 1 # 1-based index
+                        
+                        # Fallback for others (e.g. 一车间, 二车间 if they exist)
+                        # Try to handle generic numbers if needed, or just push to end
+                        return 999
+                    
+                    radar_stats['sort_key'] = radar_stats['workshop'].apply(ws_sort_key)
+                    # If sort_key identical (e.g. both unknown), sort by name
+                    radar_stats = radar_stats.sort_values(by=['sort_key', 'workshop'])
+                    
+                    # Format for table display
+                    comp_df = radar_stats.copy()
+                    
+                    # Rename columns
+                    rename_map = {
+                        "workshop": "车间",
+                        "total_acidity": "酸度",
+                        "starch": "淀粉 (%)",
+                        "moisture": "含水率 (%)"
+                    }
+                    comp_df = comp_df.rename(columns=rename_map)
+                    
+                    # Select only display columns
+                    display_cols = ["车间", "酸度", "淀粉 (%)", "含水率 (%)"]
+                    comp_df = comp_df[display_cols]
+                    
+                    # Apply Color Gradient to indicate magnitude
+                    subset_cols = ["酸度", "淀粉 (%)", "含水率 (%)"]
+                    
+                    # Formatting: Enforce 2 decimal places
+                    format_dict = {col: "{:.2f}" for col in subset_cols}
+                    
+                    event = st.dataframe(
+                        comp_df.style
+                        .background_gradient(subset=subset_cols, cmap="Blues")
+                        .format(format_dict),
+                        use_container_width=True,
+                        hide_index=True,
+                        on_select="rerun",
+                        selection_mode=["single-row", "single-column"]
+                    )
+                    
+                    # Handle Selection
+                    # We need both row (Workshop) and column (Metric) to be selected for "Cell Click" analysis
+                    # If only row is selected, we can default to showing all or just the raw data list as before.
+                    # But the st.dataframe UI usually allows collecting both if configured.
+                    
+                    sel_rows = event.selection.get('rows', [])
+                    sel_cols = event.selection.get('columns', [])
+                    
+                    if len(sel_rows) > 0:
+                        selected_row_index = sel_rows[0]
+                        selected_ws = comp_df.iloc[selected_row_index]["车间"]
+                        
+                        # Check if a specific metric column was selected
+                        selected_metric_label = sel_cols[0] if len(sel_cols) > 0 else None
+                        
+                        # Map label to internal column name
+                        # subset_cols = ["酸度", "淀粉 (%)", "含水率 (%)"]
+                        # We need a reverse mapping
+                        col_name_map = {
+                            "酸度": "total_acidity",
+                            "淀粉 (%)": "starch",
+                            "含水率 (%)": "moisture"
+                        }
+                        
+                        internal_metric = col_name_map.get(selected_metric_label)
+                        
+                        if internal_metric:
+                            # --- Single Metric Deep Dive ---
+                            st.divider()
+                            st.markdown(f"### 🔍 {selected_ws} - {selected_metric_label} 详细分析")
+                            
+                            # Filter data
+                            detail_df = df[df['workshop'] == selected_ws].copy()
+                            # Ensure numeric
+                            detail_df[internal_metric] = pd.to_numeric(detail_df[internal_metric], errors='coerce')
+                            detail_df = detail_df.dropna(subset=[internal_metric])
+                            
+                            if not detail_df.empty:
+                                # Layout: Stats | Histogram | Trend
+                                
+                                # 1. Stats
+                                series = detail_df[internal_metric]
+                                stats = series.describe()
+                                
+                                st.markdown("#### 1. 统计概览")
+                                c1, c2, c3, c4 = st.columns(4)
+                                c1.metric("样本数", int(stats['count']))
+                                c2.metric("平均值", f"{stats['mean']:.2f}")
+                                c3.metric("中位数", f"{stats['50%']:.2f}")
+                                c4.metric("标准差", f"{stats['std']:.2f}")
+                                
+                                c5, c6, c7, c8 = st.columns(4)
+                                c5.metric("最小值", f"{stats['min']:.2f}")
+                                c6.metric("25%分位", f"{stats['25%']:.2f}")
+                                c7.metric("75%分位", f"{stats['75%']:.2f}")
+                                c8.metric("最大值", f"{stats['max']:.2f}")
+                                
+                                # Layout: Stats | SPC Charts (Single Row)
+                                
+                                st.markdown("#### 1. 过程能力与分布分析 (Process Capability & SPC)")
+                                
+                                import scipy.stats as stats
+                                import numpy as np
+
+                                # Process Capability Logic
+                                mu, std = stats.norm.fit(detail_df[internal_metric])
+                                
+                                # Get Global Specs from DB
+                                from src.data.specs import get_spec_dict
+                                spec_dict = get_spec_dict(db_url)
+                                
+                                # Default Fallback (Mu +/- 4 Std)
+                                def_lsl = float(mu - 4*std)
+                                def_usl = float(mu + 4*std)
+                                
+                                # Key format: "entry_{metric_col}"
+                                db_key = f"entry_{internal_metric}"
+                                
+                                if db_key in spec_dict:
+                                    lsl_input, usl_input = spec_dict[db_key]
+                                else:
+                                    lsl_input, usl_input = def_lsl, def_usl
+
+                                # Calculate Indices
+                                if std > 0:
+                                    Cp = (usl_input - lsl_input) / (6 * std)
+                                    Cpu = (usl_input - mu) / (3 * std)
+                                    Cpl = (mu - lsl_input) / (3 * std)
+                                    Cpk = min(Cpu, Cpl)
+                                else:
+                                    Cp, Cpk = 0, 0
+
+                                # Display Metrics
+                                spc_c1, spc_c2, spc_c3, spc_c4 = st.columns(4)
+                                spc_c1.metric("规格下限 (LSL)", f"{lsl_input:.2f}")
+                                spc_c2.metric("规格上限 (USL)", f"{usl_input:.2f}")
+                                spc_c3.metric("Cp (过程能力)", f"{Cp:.3f}")
+                                spc_c4.metric("Cpk (过程绩效)", f"{Cpk:.3f}")
+                                
+                                # Create 3 columns for charts
+                                c_dist, c_qq, c_box = st.columns(3)
+                                
+                                # Common Height
+                                CHART_HEIGHT = 500
+                                
+                                # --- Chart 1: Distribution ---
+                                with c_dist:
+                                    # Fit Normal Distribution (Already done above)
+                                    pass
+                                    
+                                    # Histogram
+                                    fig_dist = px.histogram(
+                                        detail_df, x=internal_metric, nbins=30,
+                                        title=f"分布拟合 (μ={mu:.2f}, σ={std:.2f})",
+                                        labels={internal_metric: selected_metric_label},
+                                        color_discrete_sequence=['#636EFA'],
+                                        opacity=0.6,
+                                        histnorm='probability density'
+                                    )
+                                    
+                                    # Add Specification Lines
+                                    fig_dist.add_vline(x=lsl_input, line_width=2, line_dash="dash", line_color="red", annotation_text="LSL")
+                                    fig_dist.add_vline(x=usl_input, line_width=2, line_dash="dash", line_color="red", annotation_text="USL")
+                                    
+                                    # Add Actual Normal Curve (Red)
+                                    x_range = np.linspace(detail_df[internal_metric].min(), detail_df[internal_metric].max(), 100)
+                                    pdf = stats.norm.pdf(x_range, mu, std)
+                                    fig_dist.add_trace(go.Scatter(
+                                        x=x_range, y=pdf, 
+                                        mode='lines', name='实际正态拟合',
+                                        line=dict(color='red', width=2)
+                                    ))
+                                    
+                                    # Add Standard Normal Curve (Green Dashed) - If config exists
+                                    STANDARD_RANGES = {
+                                        "total_acidity": {"min": 1.2, "max": 2.2}, 
+                                        "starch": {"min": 13.0, "max": 20.0},
+                                        "moisture": {"min": 54.0, "max": 62.0},
+                                        "sugar": {"min": 0.5, "max": 2.5},
+                                        "alcohol": {"min": 2.5, "max": 5.5}
+                                    }
+                                    
+                                    if internal_metric in STANDARD_RANGES:
+                                        std_cfg = STANDARD_RANGES[internal_metric]
+                                        std_target = (std_cfg["min"] + std_cfg["max"]) / 2
+                                        # Assume Process Capability Cp=1.0 i.e., Range = 6*Sigma
+                                        std_sigma = (std_cfg["max"] - std_cfg["min"]) / 6
+                                        
+                                        # Use same x_range or wider if needed? 
+                                        # Use standard range to ensure curve is visible even if data is far off
+                                        x_min = min(x_range.min(), std_cfg["min"])
+                                        x_max = max(x_range.max(), std_cfg["max"])
+                                        x_range_std = np.linspace(x_min, x_max, 100)
+                                        
+                                        # User Request: Standard curve should use ACTUAL Mean (mu) to compare Spread only
+                                        pdf_std = stats.norm.pdf(x_range_std, mu, std_sigma)
+                                        
+                                        fig_dist.add_trace(go.Scatter(
+                                            x=x_range_std, y=pdf_std,
+                                            mode='lines', name='标准分布 (仅参考波幅)',
+                                            line=dict(color='green', dash='dash', width=2)
+                                        ))
+                                    
+                                    fig_dist.update_layout(
+                                        height=CHART_HEIGHT, 
+                                        showlegend=True, 
+                                        margin=dict(l=20, r=20, t=40, b=20),
+                                        xaxis_title=selected_metric_label,
+                                        yaxis_title="概率密度"
+                                    )
+                                    st.plotly_chart(fig_dist, use_container_width=True)
+                                
+                                # --- Chart 2: Q-Q Plot ---
+                                with c_qq:
+                                    # Calculate quantiles
+                                    sorted_data = np.sort(detail_df[internal_metric])
+                                    theoretical_q = stats.probplot(detail_df[internal_metric], dist="norm", plot=None)[0][0]
+                                    
+                                    fig_qq = go.Figure()
+                                    fig_qq.add_trace(go.Scatter(
+                                        x=theoretical_q, y=sorted_data,
+                                        mode='markers', name='实测数据',
+                                        marker=dict(color='#00CC96')
+                                    ))
+                                    
+                                    # Add reference line
+                                    min_q, max_q = min(theoretical_q), max(theoretical_q)
+                                    fig_qq.add_trace(go.Scatter(
+                                        x=[min_q, max_q],
+                                        y=[min_q * std + mu, max_q * std + mu],
+                                        mode='lines', name='参考线 (正态)',
+                                        line=dict(color='red', dash='dash')
+                                    ))
+                                    
+                                    fig_qq.update_layout(
+                                        title=f"Q-Q 图 (正态性检验)",
+                                        xaxis_title="理论分位数",
+                                        yaxis_title="观测值",
+                                        height=CHART_HEIGHT,
+                                        margin=dict(l=20, r=20, t=40, b=20),
+                                        legend=dict(x=0.02, y=0.98)
+                                    )
+                                    st.plotly_chart(fig_qq, use_container_width=True)
+                                
+                                # --- Chart 3: Box Plot ---
+                                with c_box:
+                                    fig_box = px.box(
+                                        detail_df, y=internal_metric,
+                                        title=f"箱线图 (异常值检测)",
+                                        labels={internal_metric: selected_metric_label},
+                                        color_discrete_sequence=['#ff7f0e'],
+                                        points="all" 
+                                    )
+                                    fig_box.update_layout(
+                                        height=CHART_HEIGHT, 
+                                        margin=dict(l=20, r=20, t=40, b=20),
+                                        yaxis_title=selected_metric_label
+                                    )
+                                    st.plotly_chart(fig_box, use_container_width=True)
+
+                                # --- Calculations for Outliers & Stats (Hidden but needed) ---
+                                # 1. Shape & Normality
+                                skewness = stats.skew(detail_df[internal_metric])
+                                kurt = stats.kurtosis(detail_df[internal_metric])
+                                
+                                # Shapiro-Wilk Test
+                                if len(detail_df) <= 5000:
+                                    shapiro_stat, shapiro_p = stats.shapiro(detail_df[internal_metric])
+                                else:
+                                    shapiro_p = 1.0
+
+                                # 2. Outliers (IQR Method) - Needed for Box Plot Stats & Outlier List
+                                Q1 = detail_df[internal_metric].quantile(0.25)
+                                Q3 = detail_df[internal_metric].quantile(0.75)
+                                IQR = Q3 - Q1
+                                lower_bound = Q1 - 1.5 * IQR
+                                upper_bound = Q3 + 1.5 * IQR
+                                outliers = detail_df[(detail_df[internal_metric] < lower_bound) | (detail_df[internal_metric] > upper_bound)]
+                                outlier_count = len(outliers)
+                                outlier_ratio = outlier_count / len(detail_df) * 100
+                                
+                                # --- 2. 箱线图核心统计量 (Box Plot Statistics) ---
+                                st.markdown("#### 2. 箱线图核心统计量 (Box Plot Statistics)")
+                                
+                                # 5-Number Summary
+                                min_val = detail_df[internal_metric].min()
+                                max_val = detail_df[internal_metric].max()
+                                median_val = detail_df[internal_metric].median()
+                                
+                                box_stats = {
+                                    "统计量": ["最小值 (Min)", "下四分位数 (Q1)", "中位数 (Median)", "上四分位数 (Q3)", "最大值 (Max)", "四分位距 (IQR)", "下边缘 (Lower Fence)", "上边缘 (Upper Fence)"],
+                                    "数值": [min_val, Q1, median_val, Q3, max_val, IQR, lower_bound, upper_bound],
+                                    "含义说明": [
+                                        "全样本中的最低实测值。如果小于下边缘，说明存在极低异常值。",
+                                        "25%分位数。25%的数据小于此值。它是箱体的底部，代表核心数据的下限。",
+                                        "中位数。将数据从小到大排列，位于正中间的数值。比平均值更能代表大多数情况（不受极端值影响）。",
+                                        "75%分位数。75%的数据小于此值。它是箱体的顶部，代表核心数据的上限。",
+                                        "全样本中的最高实测值。如果大于上边缘，说明存在极高异常值。",
+                                        "四分位距 (Q3-Q1)。箱体的高度，反映了中间50%主流数据的波动范围。IQR越小，生产越稳定。",
+                                        "下边缘 (Q1 - 1.5*IQR)。统计学上判定'偏低异常'的警戒线。低于此线的数据通常被视为异常波动。",
+                                        "上边缘 (Q3 + 1.5*IQR)。统计学上判定'偏高异常'的警戒线。高于此线的数据通常被视为异常波动。"
+                                    ]
+                                }
+                                st.dataframe(pd.DataFrame(box_stats).style.format({"数值": "{:.2f}"}), use_container_width=True, hide_index=True)
+                                
+                                with st.expander("📖 如何解读箱体图 (Box Plot Guide)"):
+                                    st.markdown("""
+                                    **1. 包含的数据点**
+                                    - **最小值 (Min)**: 数据的最小数值（若有异常值，可能小于下边缘）。
+                                    - **下四分位数 (Q1)**: 数据从小到大排序后，25%位置上的值，构成箱体下边界。
+                                    - **中位数 (Median/Q2)**: 数据排序后位于中间的值，是箱体内的那条线。
+                                    - **上四分位数 (Q3)**: 数据从小到大排序后，75%位置上的值，构成箱体上边界。
+                                    - **最大值 (Max)**: 数据的最大数值（若有异常值，可能大于上边缘）。
+                                    - **四分位距 (IQR)**: Q3 - Q1，衡量数据中间50%的分布范围。
+                                    - **异常值 (Outliers)**: 超出“上边缘”（Q3 + 1.5*IQR）或“下边缘”（Q1 - 1.5*IQR）的数据。
+
+                                    **2. 图形解读**
+                                    - **箱体**: 表示数据中间50%的分布范围（Q1到Q3）。
+                                    - **中位数线**: 指示数据的中心位置。
+                                    - **须线**: 延伸到除去异常值后的最大/小范围（Plotly中通常为 Fence 范围内的极值）。
+                                    - **异常值点**: 单独显示的离群点。
+                                    - **形态分析**: 
+                                        - 如果中位数偏向箱体上方，说明数据左偏；
+                                        - 如果箱体很长，说明数据分布较散；
+                                        - 如果有很多异常值点，说明生产过程可能不稳定。
+                                    """)
+
+                                # Show Outlier Details (Attached to Box Plot Section now)
+                                if not outliers.empty:
+                                    st.markdown(f"**🚨 异常值明细列表 (其中 {selected_metric_label} < {lower_bound:.2f} 或 > {upper_bound:.2f})**")
+                                    
+                                    # Display relevant columns
+                                    out_cols = ['inspect_date', 'team', 'pit_no', 'layer', 'total_acidity', 'starch', 'moisture']
+                                    # Ensure cols exist
+                                    out_cols = [c for c in out_cols if c in detail_df.columns]
+                                    
+                                    out_df_disp = outliers[out_cols].copy()
+                                    
+                                    col_map_out = {
+                                        'inspect_date': '日期', 'team': '班组', 'pit_no': '窖号', 'layer': '层次',
+                                        'total_acidity': '酸度', 'starch': '淀粉', 'moisture': '水分'
+                                    }
+                                    out_df_disp = out_df_disp.rename(columns=col_map_out)
+                                    
+                                    # Format metrics
+                                    fmt_dict = {}
+                                    if '酸度' in out_df_disp.columns: fmt_dict['酸度'] = "{:.2f}"
+                                    if '淀粉' in out_df_disp.columns: fmt_dict['淀粉'] = "{:.1f}"
+                                    if '水分' in out_df_disp.columns: fmt_dict['水分'] = "{:.1f}"
+                                    
+                                    st.dataframe(
+                                        out_df_disp.style.format(fmt_dict),
+                                        use_container_width=True,
+                                        hide_index=True
+                                    )
+
+                                # --- 3. 数据分布区间占比 (Range Distribution) ---
+                                st.markdown("#### 3. 数据分布区间占比 (Range Distribution)")
+                                
+                                # Auto-binning: User requested 8 bins
+                                range_series = detail_df[internal_metric]
+                                
+                                # Calculate bins
+                                n_bins = 8
+                                bin_counts = range_series.value_counts(bins=n_bins, sort=False)
+                                
+                                # Create DataFrame
+                                dist_df = pd.DataFrame({
+                                    "区间范围": bin_counts.index.astype(str),
+                                    "记录数": bin_counts.values
+                                })
+                                
+                                # Format Interval String [left, right)
+                                # Clean up the interval string: (1.6, 1.8] -> 1.60 - 1.80
+                                def format_interval(interval_obj):
+                                    left = interval_obj.left
+                                    right = interval_obj.right
+                                    return f"{left:.2f} - {right:.2f}"
+                                
+                                dist_df["区间范围"] = bin_counts.index.map(format_interval)
+                                
+                                # Calculate Percent
+                                total = dist_df["记录数"].sum()
+                                dist_df["占比 (%)"] = (dist_df["记录数"] / total * 100).map("{:.0f}%".format)
+                                
+                                # Sort by Range (implicitly done by bin_counts(sort=False) usually, but let's ensure)
+                                # bin_counts index is IntervalIndex which sorts correctly.
+                                
+                                # Add visual bar
+                                event_range = st.dataframe(
+                                    dist_df[["区间范围", "记录数", "占比 (%)"]],
+                                    use_container_width=True,
+                                    hide_index=True,
+                                    on_select="rerun",
+                                    selection_mode=["multi-row"]
+                                )
+                                
+                                # Handle Range Selection
+                                selected_ranges = []
+                                filter_range_label = ""
+                                
+                                if len(event_range.selection['rows']) > 0:
+                                    sel_idxs = event_range.selection['rows']
+                                    
+                                    labels = []
+                                    for idx in sel_idxs:
+                                        label = dist_df.iloc[idx]["区间范围"]
+                                        labels.append(label)
+                                        try:
+                                            parts = label.split(' - ')
+                                            if len(parts) == 2:
+                                                r_min = float(parts[0])
+                                                r_max = float(parts[1])
+                                                selected_ranges.append((r_min, r_max))
+                                        except:
+                                            pass
+                                    
+                                    if selected_ranges:
+                                        filter_range_label = ", ".join(labels)
+                                        st.info(f"👉 已根据选择的 **{len(selected_ranges)}** 个区间筛选下方的详细数据列表: {filter_range_label}")
+
+                                # 4. Descriptive Stats Table (Existing)
+                                stats_title = "#### 4. 基础统计概览"
+                                if selected_ranges:
+                                    stats_title += f" (筛选 {len(selected_ranges)} 个区间)"
+                                st.markdown(stats_title)
+                            
+                            # Filter main df for this workshop
+                            detail_df = df[df['workshop'] == selected_ws].copy()
+                            # Ensure numeric again for filtering
+                            detail_df[internal_metric] = pd.to_numeric(detail_df[internal_metric], errors='coerce')
+                            
+                            # 1. Calculate Total Daily Counts (Before Filter)
+                            daily_totals = detail_df.groupby('inspect_date').size().rename('total_count')
+                            
+                            # Apply Range Filter if selected
+                            if selected_ranges:
+                                # Create a combined mask
+                                mask = pd.Series(False, index=detail_df.index)
+                                for (r_min, r_max) in selected_ranges:
+                                    sub_mask = (detail_df[internal_metric] >= r_min) & (detail_df[internal_metric] <= r_max)
+                                    mask = mask | sub_mask
+                                
+                                # Filter
+                                detail_df = detail_df[mask]
+                                    
+                                # 2. Calculate Daily Range Counts (After Filter)
+                                daily_range_counts = detail_df.groupby('inspect_date').size().rename('range_count')
+                                
+                                # 3. Merge and Compute Proportion
+                                daily_stats = pd.concat([daily_totals, daily_range_counts], axis=1).fillna(0)
+                                daily_stats['proportion'] = (daily_stats['range_count'] / daily_stats['total_count'] * 100).round(1)
+                                daily_stats = daily_stats.sort_index(ascending=False) # Recent dates first
+                                
+                                # 4. Plot Daily Proportion Trend
+                                st.markdown(f"##### 📅 所选区间 ({len(selected_ranges)}个) 的以每日占比趋势")
+                                
+                                fig_trend = px.bar(
+                                    daily_stats.reset_index(), 
+                                    x='inspect_date', 
+                                    y='proportion',
+                                    text='proportion',
+                                    title=f"区间占比趋势 (合计)",
+                                    labels={'proportion': '占比 (%)', 'inspect_date': '日期'},
+                                    color_discrete_sequence=['#00CC96']
+                                )
+                                fig_trend.update_traces(texttemplate='%{text:.1f}%', textposition='outside')
+                                fig_trend.update_layout(height=350, yaxis_range=[0, 105], margin=dict(l=20, r=20, t=40, b=20))
+                                st.plotly_chart(fig_trend, use_container_width=True)
+                                    
+                                # 5. Plot Interaction Analysis (Refined: Heatmap + Scatter)
+                                st.markdown(f"##### 🔗 关联分析 (Correlation Analysis)")
+                                
+                                # Define columns for interaction
+                                interaction_cols = ["total_acidity", "starch", "moisture"]
+                                interaction_labels = {"total_acidity": "酸度", "starch": "淀粉", "moisture": "水分"}
+                                
+                                # Ensure columns exist and numeric
+                                valid_cols = [c for c in interaction_cols if c in detail_df.columns]
+                                for c in valid_cols:
+                                    detail_df[c] = pd.to_numeric(detail_df[c], errors='coerce')
+                                
+                                if len(valid_cols) >= 2:
+                                    c_heat, c_scat = st.columns([1, 1.5]) # Split layout
+                                    
+                                    # A. Correlation Heatmap
+                                    with c_heat:
+                                        corr_matrix = detail_df[valid_cols].corr()
+                                        
+                                        # Rename index/cols for display
+                                        disp_corr = corr_matrix.rename(index=interaction_labels, columns=interaction_labels)
+                                        
+                                        fig_corr = px.imshow(
+                                            disp_corr,
+                                            text_auto=True,
+                                            color_continuous_scale="RdBu_r",
+                                            zmin=-1, zmax=1,
+                                            title="相关系数热力图"
+                                        )
+                                        fig_corr.update_layout(height=400, margin=dict(l=20, r=20, t=40, b=20))
+                                        st.plotly_chart(fig_corr, use_container_width=True)
+                                            
+                                        # B. Pairwise Scatter Plots (Tabs)
+                                        with c_scat:
+                                            import itertools
+                                            pairs = list(itertools.combinations(valid_cols, 2))
+                                            
+                                            if pairs:
+                                                tab_labels = [f"{interaction_labels[p[0]]} vs {interaction_labels[p[1]]}" for p in pairs]
+                                                tabs = st.tabs(tab_labels)
+                                                
+                                                for i, (col_x, col_y) in enumerate(pairs):
+                                                    with tabs[i]:
+                                                        fig_scatter = px.scatter(
+                                                            detail_df,
+                                                            x=col_x,
+                                                            y=col_y,
+                                                            color=internal_metric, # Color by Context
+                                                            title=f"{interaction_labels[col_x]} vs {interaction_labels[col_y]}",
+                                                            labels=interaction_labels,
+                                                            color_continuous_scale="Viridis",
+                                                            trendline="ols" if len(detail_df) > 1 else None
+                                                        )
+                                                        fig_scatter.update_layout(height=400, margin=dict(l=20, r=20, t=40, b=20))
+                                                        st.plotly_chart(fig_scatter, use_container_width=True)
+                                            
+                                        st.caption("ℹ️ **解读**: 左图为相关系数矩阵。右侧可通过标签页切换查看 **酸度、淀粉、水分** 两两之间的详细散点分布。")
+                                    
+
+                                    
+                            detail_df = detail_df.sort_values(by='inspect_date', ascending=False)
+                            
+                            cols_to_show = ['inspect_date', 'team', 'pit_no', 'layer', 'total_acidity', 'starch', 'moisture', 'sugar', 'alcohol']
+                            col_map = {
+                                'inspect_date': '日期',
+                                'team': '班组',
+                                'pit_no': '窖号',
+                                'layer': '层次',
+                                'total_acidity': '酸度',
+                                'starch': '淀粉',
+                                'moisture': '水分',
+                                'sugar': '糖分',
+                                'alcohol': '酒精度'
+                            }
+                            final_cols = [c for c in cols_to_show if c in detail_df.columns]
+                            detail_df = detail_df[final_cols].rename(columns=col_map)
+                            
+                            st.dataframe(detail_df, use_container_width=True, hide_index=True)
+                    
+                else:
+                    st.info("所选车间无足够数据进行雷达图分析。")
+    elif analysis_type == "窖池出池分析":
+        from src.data.query import get_pit_data, get_unique_pit_values
+        import plotly.express as px
+        import plotly.graph_objects as go
+        import datetime
+        import pandas as pd
+        import numpy as np
+        
+        st.write("## 窖池出池数据统计分析")
+        
+        # --- Filters ---
+        st.sidebar.markdown("### 筛选条件")
+        try:
+            workshops = ["全部"] + get_unique_pit_values(db_url, "workshop")
+            teams = ["全部"] + get_unique_pit_values(db_url, "team")
+        except:
+            workshops, teams = ["全部"], ["全部"]
+            
+        sel_ws = st.sidebar.selectbox("车间", workshops, key="pex_ws")
+        sel_team = st.sidebar.selectbox("班组", teams, key="pex_team")
+        
+        today = datetime.date.today()
+        # Default last 60 days to see trends
+        start_date = st.sidebar.date_input("开始日期", today - datetime.timedelta(days=60), key="pex_start")
+        end_date = st.sidebar.date_input("结束日期", today, key="pex_end")
+        
+        # --- Data Fetching ---
+        with st.spinner("正在加载出池数据..."):
+            df = get_pit_data(
+                db_url,
+                workshop=sel_ws,
+                team=sel_team,
+                type_val="出池", # Hardcode to Exit
+                start_date=start_date,
+                end_date=end_date,
+                limit=None # Fetch all data
+            )
+            
+            if not df.empty:
+                # Ensure metrics are numeric
+                metrics = ['total_acidity', 'starch', 'moisture', 'sugar', 'alcohol']
+                metric_labels = {'total_acidity': '酸度', 'starch': '淀粉', 'moisture': '水分', 'sugar': '糖分', 'alcohol': '酒精度'}
+                
+                for m in metrics:
+                   df[m] = pd.to_numeric(df[m], errors='coerce')
+
+                # Data Cleaning (Exit specific logic if needed, currently no specific invalid ranges provided so we keep as is)
+                # But removing NaNs is generally good for analysis
+                # df = df.dropna(subset=metrics, how='all') 
+            
+        if df.empty:
+            st.warning("未查询到符合条件的出池数据。请调整筛选条件。")
+        else:
+            st.write(f"共分析 **{len(df)}** 条出池记录")
+            
+            # --- 1. Key Metrics Cards ---
+            st.subheader("1. 关键指标概览 (平均值)")
+            
+            # Calculate averages
+            avgs = df[metrics].mean()
+            
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("平均酸度", f"{avgs['total_acidity']:.2f}", help="平均总酸")
+            k2.metric("平均淀粉", f"{avgs['starch']:.2f}%")
+            k3.metric("平均水分", f"{avgs['moisture']:.2f}%")
+            k4.metric("平均糖分", f"{avgs['sugar']:.2f}")
+            k5.metric("平均酒精度", f"{avgs['alcohol']:.1f}%")
+            
+            st.divider()
+            
+            # --- Common Workshop Selection for Comparison ---
+            st.subheader("多车间对比设置 (Trend & Radar)")
+            # Remove "全部" for multiselect options
+            avail_ws_compare = [w for w in workshops if w != "全部"]
+            # Default to global selection if valid, else top 2
+            def_ws = [sel_ws] if sel_ws in avail_ws_compare else avail_ws_compare[:2] if len(avail_ws_compare)>=2 else avail_ws_compare
+            
+            selected_compare_ws = st.multiselect("选择要对比的车间", avail_ws_compare, default=def_ws, key="pex_compare_ws")
+            
+            if not selected_compare_ws:
+                 st.info("请选择至少一个车间进行对比分析。")
+            else:
+                # --- 2. Radar Chart Analysis (Moved Up) ---
+                st.subheader("2. 出池检验参数的中位数雷达图")
+                st.caption("展示各车间在5项核心指标上的相对表现 (中位数统计 + 动态归一化)。")
+                
+                # Use the SAME selected workshops
+                radar_df = df[df['workshop'].isin(selected_compare_ws)]
+                
+                # Coerce numeric
+                for m in metrics:
+                    # Work on a slice of df to calculate global max scope
+                    df[m] = pd.to_numeric(df[m], errors='coerce').fillna(0.0)
+                    radar_df[m] = df.loc[radar_df.index, m] # Sync logic
+                
+                # Calculate MEDIAN
+                radar_stats = radar_df.groupby('workshop')[metrics].median().reset_index()
+                
+                # Calculate Global Max (Median) across ALL workshops
+                all_ws_stats = df.groupby('workshop')[metrics].median()
+                global_max = all_ws_stats.max()
+                global_max = global_max.replace(0, 1) # Safety
+                
+                if not radar_stats.empty:
+                    # Layout: 4 charts per row
+                    rows = list(radar_stats.iterrows())
+                    cols_per_row = 4
+                    
+                    for i in range(0, len(rows), cols_per_row):
+                        cols = st.columns(cols_per_row)
+                        for j in range(cols_per_row):
+                            if i + j < len(rows):
+                                idx, row = rows[i+j]
+                                with cols[j]:
+                                    ws_name = row['workshop']
+                                    
+                                    # Normalize for Plotting
+                                    r_vals = [row[m] / global_max[m] for m in metrics]
+                                    r_vals += [r_vals[0]]
+                                    
+                                    theta_vals = [metric_labels[m] for m in metrics]
+                                    theta_vals += [theta_vals[0]]
+                                    
+                                    # Real values
+                                    real_vals = [row[m] for m in metrics]
+                                    real_vals += [real_vals[0]]
+                                    
+                                    # Display Key Metrics (Compact)
+                                    m_kv = [f"<b>{metric_labels[m]}</b>: {row[m]:.2f}" for m in metrics]
+                                    # Join with separator, maybe split lines if too long
+                                    # 5 items is long for one line. Split 3/2
+                                    line1 = " | ".join(m_kv[:3])
+                                    line2 = " | ".join(m_kv[3:])
+                                    
+                                    st.markdown(f"""
+                                    <div style="text-align: center; margin-bottom: 5px; font-size: 0.8em; color: #555;">
+                                        {line1}<br>{line2}
+                                    </div>
+                                    """, unsafe_allow_html=True)
+                                    
+                                    fig = go.Figure()
+                                    fig.add_trace(go.Scatterpolar(
+                                        r=r_vals,
+                                        theta=theta_vals,
+                                        fill='toself',
+                                        name=ws_name,
+                                        line_color='#AB63FA' if j % 2 == 0 else '#FFA15A',
+                                        hovertemplate="%{theta}: <b>%{customdata:.2f}</b><br>相对强度: %{r:.2f}",
+                                        customdata=real_vals
+                                    ))
+                                    
+                                    fig.update_layout(
+                                        polar=dict(
+                                            radialaxis=dict(visible=True, range=[0, 1.0])
+                                        ),
+                                        title=dict(text=f"{ws_name}", x=0.5),
+                                        showlegend=False,
+                                        height=350,
+                                        margin=dict(t=50, b=30, l=40, r=40)
+                                    )
+                                    st.plotly_chart(fig, use_container_width=True)
+                    
+                    # Compare Table (Enhanced Interactive Version)
+                    st.divider()
+                    st.markdown("#### 📊 车间出池主要指标对比表 (中位数)")
+                    
+                    # Sort workshops by custom order
+                    def ws_sort_key(ws_name):
+                        # Define the order priority (partial match logic)
+                        order_list = [
+                            "三车间", "四车间", "五车间", "六车间", 
+                            "十车间东", "十车间西", 
+                            "十一车间", "十二车间", "十三车间"
+                        ]
+                        
+                        for idx, keyword in enumerate(order_list):
+                            if keyword in ws_name:
+                                return idx + 1 # 1-based index
+                        
+                        # Fallback for others
+                        return 999
+                    
+                    radar_stats['sort_key'] = radar_stats['workshop'].apply(ws_sort_key)
+                    radar_stats = radar_stats.sort_values(by=['sort_key', 'workshop'])
+                    
+                    # Format for table display
+                    comp_df = radar_stats.copy()
+                    
+                    # Rename columns
+                    rename_map = {"workshop": "车间"}
+                    # metric_labels: {'total_acidity': '酸度', ...}
+                    rename_map.update(metric_labels)
+                    
+                    comp_df = comp_df.rename(columns=rename_map)
+                    
+                    # Select display columns
+                    display_cols = ["车间"] + list(metric_labels.values())
+                    comp_df = comp_df[display_cols]
+                    
+                    # Apply Color Gradient
+                    subset_cols = list(metric_labels.values())
+                    
+                    # Formatting
+                    format_dict = {col: "{:.2f}" for col in subset_cols}
+                    
+                    event = st.dataframe(
+                        comp_df.style
+                        .background_gradient(subset=subset_cols, cmap="Greens")
+                        .format(format_dict),
+                        use_container_width=True,
+                        hide_index=True,
+                        on_select="rerun",
+                        selection_mode=["single-row", "single-column"]
+                    )
+                    
+                    # Handle Selection
+                    sel_rows = event.selection.get('rows', [])
+                    sel_cols = event.selection.get('columns', [])
+                    
+                    # --- 3. Trend Analysis (Multi-Workshop) ---
+                    st.divider()
+                    
+                    with st.expander("3. 每日平均指标趋势 (按车间对比)", expanded=True):
+                        # Fetch data for selected workshops
+                        trend_df_multi = get_pit_data(
+                            db_url,
+                            workshop=selected_compare_ws,
+                            type_val="出池",
+                            start_date=start_date,
+                            end_date=end_date,
+                            limit=None
+                        )
+                        
+                        if not trend_df_multi.empty:
+                            for m in metrics:
+                                trend_df_multi[m] = pd.to_numeric(trend_df_multi[m], errors='coerce')
+                            
+                            # Group by Date and Workshop
+                            daily_grp = trend_df_multi.groupby(['inspect_date', 'workshop'])[metrics].mean().reset_index()
+                            daily_grp = daily_grp.sort_values('inspect_date')
+                            
+                            # Generate charts for all 5 metrics
+                            for m in metrics:
+                                fig = px.line(
+                                    daily_grp, x='inspect_date', y=m, color='workshop',
+                                    title=f"各车间{metric_labels[m]}日均值趋势", markers=True
+                                )
+                                # Compact layout: Reduced height, tighter margins
+                                fig.update_layout(
+                                    height=200, 
+                                    xaxis_title=None, 
+                                    yaxis_title=metric_labels[m],
+                                    margin=dict(l=10, r=10, t=30, b=10),
+                                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+                                )
+                                st.plotly_chart(fig, use_container_width=True)
+                            
+                        else:
+                            st.warning("所选车间在指定日期范围内无有效数据。")
+
+                    # Drill-down Analysis (If a row is selected in the Comparison Table)
+                    if len(sel_rows) > 0:
+                        selected_row_index = sel_rows[0]
+                        selected_ws = comp_df.iloc[selected_row_index]["车间"]
+                        
+                        # Check if a specific metric column was selected
+                        selected_metric_label = sel_cols[0] if len(sel_cols) > 0 else None
+                        
+                        # Reverse map label to internal column name
+                        # metric_labels e.g. {'total_acidity': '酸度', ...}
+                        # Invert it
+                        col_name_map = {v: k for k, v in metric_labels.items()}
+                        
+                        internal_metric = col_name_map.get(selected_metric_label)
+                        
+                        if internal_metric:
+                            # --- Single Metric Deep Dive ---
+                            st.divider()
+                            st.markdown(f"### 🔍 {selected_ws} - {selected_metric_label} 详细分析")
+                            
+                            # Filter data
+                            detail_df = df[df['workshop'] == selected_ws].copy()
+                            # Ensure numeric
+                            detail_df[internal_metric] = pd.to_numeric(detail_df[internal_metric], errors='coerce')
+                            detail_df = detail_df.dropna(subset=[internal_metric])
+                            
+                            if not detail_df.empty:
+                                # Layout: Stats | Histogram | Trend
+                                
+                                # 1. Stats
+                                series = detail_df[internal_metric]
+                                stats_vals = series.describe()
+                                
+                                st.markdown("#### 1. 统计概览")
+                                c1, c2, c3, c4 = st.columns(4)
+                                c1.metric("样本数", int(stats_vals['count']))
+                                c2.metric("平均值", f"{stats_vals['mean']:.2f}")
+                                c3.metric("中位数", f"{stats_vals['50%']:.2f}")
+                                c4.metric("标准差", f"{stats_vals['std']:.2f}")
+                                
+                                c5, c6, c7, c8 = st.columns(4)
+                                c5.metric("最小值", f"{stats_vals['min']:.2f}")
+                                c6.metric("25%分位", f"{stats_vals['25%']:.2f}")
+                                c7.metric("75%分位", f"{stats_vals['75%']:.2f}")
+                                c8.metric("最大值", f"{stats_vals['max']:.2f}")
+                                
+                                # Layout: Stats | SPC Charts
+                                with st.expander("1. 过程能力与分布分析 (Process Capability & SPC)", expanded=True):
+                                
+                                    import scipy.stats as stats
+                                    import numpy as np
+                                    
+                                    # Process Capability Logic
+                                    mu, std = stats.norm.fit(detail_df[internal_metric])
+                                    
+                                    # Get Global Specs from DB
+                                    from src.data.specs import get_spec_dict
+                                    spec_dict = get_spec_dict(db_url)
+                                    
+                                    # Default Fallback (Mu +/- 4 Std)
+                                    def_lsl = float(mu - 4*std)
+                                    def_usl = float(mu + 4*std)
+                                    
+                                    # Key format: "exit_{metric_col}"
+                                    db_key = f"exit_{internal_metric}"
+                                    
+                                    if db_key in spec_dict:
+                                        lsl_input, usl_input = spec_dict[db_key]
+                                    else:
+                                        lsl_input, usl_input = def_lsl, def_usl
+
+                                    # Calculate Indices
+                                    if std > 0:
+                                        Cp = (usl_input - lsl_input) / (6 * std)
+                                        Cpu = (usl_input - mu) / (3 * std)
+                                        Cpl = (mu - lsl_input) / (3 * std)
+                                        Cpk = min(Cpu, Cpl)
+                                    else:
+                                        Cp, Cpk = 0, 0
+
+                                    # Display Metrics
+                                    spc_c1, spc_c2, spc_c3, spc_c4 = st.columns(4)
+                                    spc_c1.metric("规格下限 (LSL)", f"{lsl_input:.2f}")
+                                    spc_c2.metric("规格上限 (USL)", f"{usl_input:.2f}")
+                                    spc_c3.metric("Cp (过程能力)", f"{Cp:.3f}")
+                                    spc_c4.metric("Cpk (过程绩效)", f"{Cpk:.3f}")
+
+                                    c_dist, c_qq, c_box = st.columns(3)
+                                    CHART_HEIGHT = 450
+                                    
+                                    # --- Chart 1: Distribution ---
+                                    with c_dist:
+                                        fig_dist = px.histogram(
+                                            detail_df, x=internal_metric, nbins=30,
+                                            title=f"分布拟合 (μ={mu:.2f}, σ={std:.2f})",
+                                            labels={internal_metric: selected_metric_label},
+                                            color_discrete_sequence=['#636EFA'],
+                                            opacity=0.6,
+                                            histnorm='probability density'
+                                        )
+                                        
+                                        # Add Specification Lines
+                                        fig_dist.add_vline(x=lsl_input, line_width=2, line_dash="dash", line_color="red", annotation_text="LSL")
+                                        fig_dist.add_vline(x=usl_input, line_width=2, line_dash="dash", line_color="red", annotation_text="USL")
+                                        
+
+                                        
+                                        x_range = np.linspace(detail_df[internal_metric].min(), detail_df[internal_metric].max(), 100)
+                                        pdf = stats.norm.pdf(x_range, mu, std)
+                                        fig_dist.add_trace(go.Scatter(
+                                            x=x_range, y=pdf, 
+                                            mode='lines', name='实际正态拟合',
+                                            line=dict(color='red', width=2)
+                                        ))
+                                        
+                                        fig_dist.update_layout(
+                                            height=CHART_HEIGHT, 
+                                            showlegend=True, 
+                                            margin=dict(l=20, r=20, t=40, b=20),
+                                            xaxis_title=selected_metric_label,
+                                            yaxis_title="概率密度"
+                                        )
+                                        st.plotly_chart(fig_dist, use_container_width=True)
+                                    
+                                    # --- Chart 2: Q-Q Plot ---
+                                    with c_qq:
+                                        sorted_data = np.sort(detail_df[internal_metric])
+                                        theoretical_q = stats.probplot(detail_df[internal_metric], dist="norm", plot=None)[0][0]
+                                        
+                                        fig_qq = go.Figure()
+                                        fig_qq.add_trace(go.Scatter(
+                                            x=theoretical_q, y=sorted_data,
+                                            mode='markers', name='实测数据',
+                                            marker=dict(color='#00CC96')
+                                        ))
+                                        
+                                        min_q, max_q = min(theoretical_q), max(theoretical_q)
+                                        fig_qq.add_trace(go.Scatter(
+                                            x=[min_q, max_q],
+                                            y=[min_q * std + mu, max_q * std + mu],
+                                            mode='lines', name='参考线',
+                                            line=dict(color='red', dash='dash')
+                                        ))
+                                        
+                                        fig_qq.update_layout(
+                                            title=f"Q-Q 图 (正态性检验)",
+                                            xaxis_title="理论分位数",
+                                            yaxis_title="观测值",
+                                            height=CHART_HEIGHT,
+                                            margin=dict(l=20, r=20, t=40, b=20),
+                                            legend=dict(x=0.02, y=0.98)
+                                        )
+                                        st.plotly_chart(fig_qq, use_container_width=True)
+                                    
+                                    # --- Chart 3: Box Plot ---
+                                    with c_box:
+                                        fig_box = px.box(
+                                            detail_df, y=internal_metric,
+                                            title=f"箱线图 (异常值检测)",
+                                            labels={internal_metric: selected_metric_label},
+                                            color_discrete_sequence=['#ff7f0e'],
+                                            points="all" 
+                                        )
+                                        fig_box.update_layout(
+                                            height=CHART_HEIGHT, 
+                                            margin=dict(l=20, r=20, t=40, b=20),
+                                            yaxis_title=selected_metric_label
+                                        )
+                                        st.plotly_chart(fig_box, use_container_width=True)
+
+                                # Outliers (IQR Method)
+                                Q1 = detail_df[internal_metric].quantile(0.25)
+                                Q3 = detail_df[internal_metric].quantile(0.75)
+                                IQR = Q3 - Q1
+                                lower_bound = Q1 - 1.5 * IQR
+                                upper_bound = Q3 + 1.5 * IQR
+                                outliers = detail_df[(detail_df[internal_metric] < lower_bound) | (detail_df[internal_metric] > upper_bound)]
+                                
+                                # --- Box Plot Stats & Outliers ---
+                                st.markdown("#### 2. 箱线图核心统计量 & 异常值")
+                                
+                                box_stats = {
+                                    "统计量": ["最小值", "Q1", "中位数", "Q3", "最大值", "IQR", "下边缘", "上边缘"],
+                                    "数值": [stats_vals['min'], Q1, stats_vals['50%'], Q3, stats_vals['max'], IQR, lower_bound, upper_bound]
+                                }
+                                st.dataframe(pd.DataFrame(box_stats).style.format({"数值": "{:.2f}"}), use_container_width=True, hide_index=True)
+                                
+                                if not outliers.empty:
+                                    st.markdown(f"**🚨 异常值 ({len(outliers)}条)**")
+                                    out_cols = ['inspect_date', 'team', 'pit_no', 'layer'] + metrics
+                                    out_cols = [c for c in out_cols if c in detail_df.columns]
+                                    st.dataframe(outliers[out_cols], use_container_width=True, hide_index=True)
+
+                                # --- 3. Range Distribution ---
+                                st.markdown("#### 3. 数据分布区间占比")
+                                range_series = detail_df[internal_metric]
+                                n_bins = 8
+                                bin_counts = range_series.value_counts(bins=n_bins, sort=False)
+                                dist_df = pd.DataFrame({"区间范围": bin_counts.index.astype(str), "记录数": bin_counts.values})
+                                
+                                def fmt_iv(iv): return f"{iv.left:.2f} - {iv.right:.2f}"
+                                dist_df["区间范围"] = bin_counts.index.map(fmt_iv)
+                                dist_df["占比"] = (dist_df["记录数"] / dist_df["记录数"].sum() * 100).map("{:.1f}%".format)
+                                
+                                # Interactive Table
+                                event_range = st.dataframe(
+                                    dist_df, 
+                                    use_container_width=True, 
+                                    hide_index=True,
+                                    on_select="rerun",
+                                    selection_mode=["multi-row"]
+                                )
+                                
+                                # Handle Selection
+                                sel_r_rows = event_range.selection.get('rows', [])
+                                if sel_r_rows:
+                                    # Parse selected ranges
+                                    selected_ranges = []
+                                    sel_labels = []
+                                    
+                                    # Use the exact interval from bin_counts index to avoid precision issues
+                                    # sel_r_rows contains indices relative to the original dataframe (0-based)
+                                    # which corresponds 1:1 with bin_counts.index
+                                    for r_idx in sel_r_rows:
+                                        if r_idx < len(bin_counts):
+                                            interval = bin_counts.index[r_idx]
+                                            selected_ranges.append((interval.left, interval.right))
+                                            
+                                            # Label using the displayed string for feedback
+                                            sel_labels.append(dist_df.iloc[r_idx]["区间范围"])
+                                    
+                                    if selected_ranges:
+                                        st.info(f"👉 已根据选择的 **{len(selected_ranges)}** 个区间筛选数据: {', '.join(sel_labels)}")
+                                        
+                                        # Filter detail_df
+                                        mask = pd.Series(False, index=detail_df.index)
+                                        for (rmin, rmax) in selected_ranges:
+                                            # Use strictly greater than left (unless it's the very first bin which might include min?)
+                                            # pd.cut defaults to (a, b].
+                                            # Typically: val > rmin and val <= rmax
+                                            # BUT for the very first bin, it usually includes the left edge if include_lowest=True.
+                                            # simplify to use inclusive for now to catch edges, or use > and <=
+                                            
+                                            # pd.value_counts(bins=...) uses cut. Default right=True (a, b].
+                                            # If we use >= rmin, we might overlap?
+                                            # Ideally we replicate cut logic: > left and <= right.
+                                            # However, floating point precision might require tolerance.
+                                            # Let's use inclusive bounds to be safe for user expectations.
+                                            mask |= (detail_df[internal_metric] >= rmin) & (detail_df[internal_metric] <= rmax)
+                                        
+                                        filtered_detail = detail_df[mask].copy()
+                                        
+                                        if not filtered_detail.empty:
+                                            # 1. Split Charts: Daily Count & Proportion
+                                            st.markdown(f"##### 📊 {selected_metric_label} (所选区间) 每日趋势分析")
+                                            
+                                            # Calculation
+                                            # A. Filtered Count (Numerator)
+                                            daily_count = filtered_detail.groupby('inspect_date').size().reset_index(name='count')
+                                            
+                                            # B. Total Count for Workshop (Denominator)
+                                            daily_total = detail_df.groupby('inspect_date').size().reset_index(name='total')
+                                            
+                                            # C. Merge & Calculate Ratio
+                                            merged_daily = pd.merge(daily_count, daily_total, on='inspect_date', how='left')
+                                            merged_daily['ratio'] = (merged_daily['count'] / merged_daily['total']) * 100
+                                            merged_daily = merged_daily.sort_values('inspect_date')
+                                            
+                                            # Chart 1: Daily Count
+                                            fig_count = px.line(
+                                                merged_daily, x='inspect_date', y='count',
+                                                title=f"A. 每日出池数量 (所选区间)",
+                                                labels={'count': "数量", 'inspect_date': "日期"},
+                                                markers=True,
+                                                text='count'
+                                            )
+                                            fig_count.update_traces(textposition='top center', line_color='#636EFA')
+                                            fig_count.update_layout(height=350, margin=dict(l=20, r=20, t=40, b=20))
+                                            st.plotly_chart(fig_count, use_container_width=True)
+                                            
+                                            st.divider()
+                                            
+                                            # Chart 2: Daily Proportion
+                                            fig_prop = px.line(
+                                                merged_daily, x='inspect_date', y='ratio',
+                                                title=f"B. 每日占比 (%) (所选区间)",
+                                                labels={'ratio': "占比 (%)", 'inspect_date': "日期"},
+                                                markers=True,
+                                                text='ratio' 
+                                            )
+                                            fig_prop.update_traces(
+                                                texttemplate='%{y:.1f}%', textposition='top center', 
+                                                line_color='#EF553B', line_dash='dot'
+                                            )
+                                            fig_prop.update_layout(height=350, margin=dict(l=20, r=20, t=40, b=20))
+                                            st.plotly_chart(fig_prop, use_container_width=True)
+                                            
+                                            # 2. Detailed Record Table
+                                            st.markdown(f"##### 📝 {selected_metric_label} (所选区间) 详细记录")
+                                            cols_disp = ['inspect_date', 'team', 'pit_no', 'layer'] + metrics
+                                            cols_disp = [c for c in cols_disp if c in filtered_detail.columns]
+                                            
+                                            dt_map_drill = {'inspect_date': '日期', 'team': '班组', 'pit_no': '窖号', 'layer': '层次'}
+                                            dt_map_drill.update(metric_labels)
+                                            
+                                            disp_drill = filtered_detail[cols_disp].sort_values('inspect_date', ascending=False).rename(columns=dt_map_drill)
+                                            st.dataframe(disp_drill, use_container_width=True, hide_index=True)
+                                        else:
+                                            st.warning("所选区间无数据。")
+                                
+                                # --- 4. Correlation ---
+                                st.markdown("#### 4. 关联分析")
+                                corr_cols = [m for m in metrics if m in detail_df.columns]
+                                if len(corr_cols) > 1:
+                                    corr_mat = detail_df[corr_cols].corr()
+                                    
+                                    # Rename
+                                    renamed_corr = corr_mat.rename(index=metric_labels, columns=metric_labels)
+                                    
+                                    fig_c = px.imshow(
+                                        renamed_corr, text_auto=".2f", color_continuous_scale="RdBu_r", zmin=-1, zmax=1,
+                                        title=f"相关性热力图"
+                                    )
+                                    fig_c.update_layout(height=400)
+                                    st.plotly_chart(fig_c, use_container_width=True)
+                else:
+                    st.info("所选车间无足够数据进行雷达图分析。")
+
+                st.divider()
+
+            # Data Table
+            st.divider()
+            
+            # Preparation for Data Table
+            # Filter main df for this workshop (was previously done in Range Analysis)
+            detail_df = df[df['workshop'] == sel_ws].copy()
+            
+            if not detail_df.empty:
+                st.markdown(f"#### 📝 {sel_ws} 出池详细数据列表")
+                cols_show = ['inspect_date', 'team', 'pit_no', 'layer'] + metrics
+                cols_show = [c for c in cols_show if c in detail_df.columns]
+                
+                # Rename
+                dt_map = {'inspect_date': '日期', 'team': '班组', 'pit_no': '窖号', 'layer': '层次'}
+                dt_map.update(metric_labels)
+                
+                disp_data = detail_df[cols_show].sort_values('inspect_date', ascending=False).rename(columns=dt_map)
+                st.dataframe(disp_data, use_container_width=True)
+            else:
+                 st.info(f"{sel_ws} 暂无详细数据。")
+
+    elif analysis_type == "质量数据分析":
+
+        from src.data.query import get_quality_data, get_unique_quality_values
+        import pandas as pd
+        import datetime
+        
+        st.write("## 质量/品评数据分析")
+        
+        # --- Constants ---
+        KNOWN_NEGATIVE_TERMS = [
+            '异香', '泥臭味', '稍有泥臭味', '稍有糟香味', '糟香味', '馊香', '香气小', 
+            '香气缺陷:尾味', '香气缺陷:异香', '香气缺陷:泥臭味', '香气缺陷:焦糊味', 
+            '香气缺陷:生料味', '香气缺陷:稍带尾味', '香气缺陷:稍带焦糊味', '香气缺陷:稍带麸味', 
+            '香气缺陷:稍带黄水味', '香气缺陷:稍有泥臭味', '香气缺陷:稍有焦糊味', 
+            '香气缺陷:稍有生料味', '香气缺陷:稍有糟香味', '香气缺陷:稍有糠壳味', 
+            '香气缺陷:糟香味', '香气缺陷:糠壳味', '香气缺陷:馊香', '香气缺陷:香气小', 
+            '香气缺陷:麸味', '香气缺陷:黄水味', '尾味', '杂', '欠净', '涩', '淡薄', 
+            '焦糊味', '燥辣', '爽净:欠爽净', '生料味', '稍带尾味', '稍带焦糊味', 
+            '稍带生料味', '稍带糠壳味', '稍带黄水味', '稍有焦糊味', '稍有生料味', 
+            '稍有糠壳味', '稍杂', '稍欠净', '稍涩', '稍苦', '糠壳味', '苦', 
+            '酒体:酒体欠协调', '酒体缺陷:尾味', '酒体缺陷:杂', '酒体缺陷:欠净', 
+            '酒体缺陷:涩', '酒体缺陷:淡薄', '酒体缺陷:焦糊味', '酒体缺陷:燥辣', 
+            '酒体缺陷:生料味', '酒体缺陷:稍带尾味', '酒体缺陷:稍带焦糊味', 
+            '酒体缺陷:稍带生料味', '酒体缺陷:稍带糠壳味', '酒体缺陷:稍杂', 
+            '酒体缺陷:稍欠净', '酒体缺陷:稍涩', '酒体缺陷:稍苦', '酒体缺陷:糠壳味', 
+            '酒体缺陷:苦', '酒体缺陷:酸', '酸', '黄水味'
+        ]
+        
+        # --- Filters ---
+        st.sidebar.markdown("### 筛选条件")
+        today = datetime.date.today()
+        start_date = st.sidebar.date_input("开始日期", today - datetime.timedelta(days=90), key="qa_start")
+        end_date = st.sidebar.date_input("结束日期", today, key="qa_end")
+        
+        try:
+             workshops = ["全部"] + get_unique_quality_values(db_url, "workshop")
+             ranks = ["全部"] + get_unique_quality_values(db_url, "rank")
+        except:
+             workshops = ["全部"]
+             ranks = ["全部"]
+             
+        sel_ws = st.sidebar.multiselect("车间 (多选)", workshops, default=["全部"], key="qa_ws_multi")
+        sel_rank = st.sidebar.multiselect("原酒等级 (多选)", ranks, default=["全部"], key="qa_rank_multi")
+        
+        # Handle "全部" logic: if "全部" in list or list empty, treat as None/All
+        p_ws = None if not sel_ws or "全部" in sel_ws else sel_ws
+        p_rank = None if not sel_rank or "全部" in sel_rank else sel_rank
+
+        # --- Data Fetching ---
+        with st.spinner("正在加载品评数据..."):
+            df = get_quality_data(
+                db_url,
+                workshop=p_ws,
+                rank=p_rank,
+                start_date=start_date,
+                end_date=end_date,
+                limit=None
+            )
+        
+        if df.empty:
+            st.warning("未查询到符合条件的品评数据。")
+        else:
+            st.write(f"共分析 **{len(df)}** 条品评记录")
+            st.divider()
+            
+            # --- Downgrade Analysis ---
+            st.subheader("📉 原酒降级分析 (按初始等级)")
+            st.info("说明: 当原酒的 **最终定级 (Rating)** 与 **初始级别 (Rank)** 不一致时，被视为发生降级或等级变动。")
+            
+            # Ensure columns exist
+            if 'rank' in df.columns and 'rating' in df.columns:
+                # fillna to avoid comparison errors
+                df['rank'] = df['rank'].fillna('Unknown')
+                df['rating'] = df['rating'].fillna('Unknown')
+                
+                # Logic: Inconsistent = Downgrade
+                df['is_downgrade'] = df['rank'] != df['rating']
+                
+                # Pivot / GroupBy
+                # Group by Workshop and Initial Rank
+                stats_df = df.groupby(['workshop', 'rank']).agg(
+                    total_count=('id', 'count'),
+                    downgrade_count=('is_downgrade', 'sum')
+                ).reset_index()
+                
+                # Calculate Ratio
+                stats_df['downgrade_ratio'] = stats_df['downgrade_count'] / stats_df['total_count']
+                
+                # Rename for Display
+                stats_df = stats_df.rename(columns={
+                    'workshop': '车间',
+                    'rank': '初始级别',
+                    'total_count': '检验批次',
+                    'downgrade_count': '降级/变动批次',
+                    'downgrade_ratio': '变动比例'
+                })
+                
+                # Pivot: Row=Rank, Col=Workshop, Values=Metrics
+                # 1. Pivot
+                stats_pivot = stats_df.pivot(
+                    index='初始级别', 
+                    columns='车间', 
+                    values=['检验批次', '降级/变动批次', '变动比例']
+                )
+                
+                # 2. Swap levels to have Workshop as top level
+                stats_pivot.columns = stats_pivot.columns.swaplevel(0, 1)
+                stats_pivot = stats_pivot.sort_index(axis=1)
+                
+                # 3. Fill NaN
+                stats_pivot = stats_pivot.fillna(0)
+                
+                # 4. Style
+                # Need to identify ratio columns for formatting
+                # Columns are now (Workshop, Metric)
+                
+                # Helper to format
+                # We can construct specific format dict if needed, or use Pandas Styler
+                # Identify columns for styling
+                ratio_cols = [c for c in stats_pivot.columns if c[1] == '变动比例']
+                count_cols = [c for c in stats_pivot.columns if c[1] in ['检验批次', '降级/变动批次']]
+                
+                st.dataframe(
+                    stats_pivot.style
+                        .format("{:.0f}", subset=count_cols)
+                        .format("{:.2%}", subset=ratio_cols)
+                        .background_gradient(subset=ratio_cols, cmap='Reds', axis=None),
+                    use_container_width=True
+                )
+                
+                st.divider()
+                st.subheader("📊 可视化分析")
+                
+                import plotly.express as px
+                
+                tab1, tab2 = st.tabs(["变动比例热力图", "变动比例对比图"])
+                
+                with tab1:
+                    # Heatmap: Workshop vs Rank -> Ratio
+                    # Need to pivot for imshow or use density_heatmap (but density aggregates). 
+                    # Scatter is also ok, but Heatmap is requested style usually.
+                    # Best: px.density_heatmap is for counts. We have pre-calculated ratio.
+                    # Use px.imshow after pivoting.
+                    pivot_df = stats_df.pivot(index='初始级别', columns='车间', values='变动比例').fillna(0)
+                    fig_heat = px.imshow(
+                        pivot_df,
+                        labels=dict(x="车间", y="初始级别", color="变动比例"),
+                        x=pivot_df.columns,
+                        y=pivot_df.index,
+                        text_auto='.2%',
+                        color_continuous_scale='Reds',
+                        aspect="auto"
+                    )
+                    fig_heat.update_layout(title="各车间/等级降级比例热力图")
+                    st.plotly_chart(fig_heat, use_container_width=True)
+                    
+                with tab2:
+                    # Grouped Bar Chart
+                    fig_bar = px.bar(
+                        stats_df,
+                        x="车间",
+                        y="变动比例",
+                        color="初始级别",
+                        barmode="group",
+                        text_auto='.1%',
+                        title="各车间分等级降级比例对比",
+                        hover_data=["检验批次", "降级/变动批次"]
+                    )
+                    st.plotly_chart(fig_bar, use_container_width=True)
+
+                st.divider()
+                st.subheader("📋 降级评语高频词分析")
+                
+                if 'comments' in df.columns:
+                    # Filter for downgrades only
+                    downgrade_df = df[df['is_downgrade']].copy()
+                    
+                    if not downgrade_df.empty:
+                        # Normalize separators: Chinese semi-colon/comma to English semi-colon
+                        downgrade_df['comments'] = downgrade_df['comments'].astype(str).str.replace('；', ';').str.replace(',', ';').str.replace('，', ';')
+                        
+                        # Split into list
+                        downgrade_df['comment_list'] = downgrade_df['comments'].str.split(';')
+                        
+                        # Explode (one row per comment term)
+                        exploded_df = downgrade_df.explode('comment_list')
+                        
+                        # Clean terms
+                        exploded_df['comment_term'] = exploded_df['comment_list'].str.strip()
+                        
+                        # Filter out empty strings and keep ONLY Known Negative Terms
+                        exploded_df = exploded_df[
+                             (exploded_df['comment_term'] != '') & 
+                             (exploded_df['comment_term'] != 'nan') &
+                             (exploded_df['comment_term'] != 'None') &
+                             (exploded_df['comment_term'].isin(KNOWN_NEGATIVE_TERMS))
+                        ]
+                        
+                        st.info(f"⚠️ 注意: 仅统计在 '已知负面词库' ({len(KNOWN_NEGATIVE_TERMS)}个) 中出现的评语。")
+                        
+                        if not exploded_df.empty:
+                            # Count Frequencies
+                            term_counts = exploded_df.groupby(['workshop', 'rank', 'comment_term']).size().reset_index(name='frequency')
+                            
+                            # Rename for display
+                            term_counts = term_counts.rename(columns={
+                                'workshop': '车间',
+                                'rank': '初始级别',
+                                'comment_term': '评语关键词',
+                                'frequency': '出现次数'
+                            })
+                            
+                            # Sort: Workshop -> Rank -> Frequency DESC
+                            term_counts = term_counts.sort_values(by=['车间', '初始级别', '出现次数'], ascending=[True, True, False])
+                            
+                            st.write(f"共提取到 **{len(term_counts)}** 个负面评语组合。")
+                            
+                            st.dataframe(
+                                term_counts.style.background_gradient(subset=['出现次数'], cmap='Blues'),
+                                use_container_width=True,
+                                hide_index=True
+                            )
+                            
+                            st.divider()
+                            st.subheader("🧠 AI 智能评语分析")
+                            
+                            if st.button("🤖 启动本地AI深度分析", type="primary"):
+                                with st.spinner("AI 正在分析各车间的感官缺陷数据，请稍候..."):
+                                    import re
+                                    # Prepare Data Context
+                                    # Group by Workshop AND Rank
+                                    # Use top 15 terms per group for context
+                                    top_terms_context = []
+                                    # Group by Workshop, Rank
+                                    # We can iterate the sorted term_counts
+                                    grouped = term_counts.groupby(['车间', '初始级别'])
+                                    
+                                    for (ws, rank), group in grouped:
+                                        # Get top 15 terms string: "term(count)"
+                                        # Sort just in case
+                                        group = group.sort_values(by='出现次数', ascending=False).head(15)
+                                        terms_str = ", ".join([f"{row['评语关键词']}({row['出现次数']})" for _, row in group.iterrows()])
+                                        top_terms_context.append(f"【车间: {ws}, 等级: {rank}】: {terms_str}")
+                                    
+                                    context_text = "\n".join(top_terms_context)
+                                    
+                                    system_prompt = f"""
+                                    你是一位专业的白酒感官分析师。
+                                    以下是各车间、各等级原酒在降级批次中出现频率最高的**负面感官评语**统计数据。
+                                    
+                                    任务要求：
+                                    1. **归纳缺陷**: 请分析各车间主要存在的感官质量缺陷是什么 (如泥臭、焦糊、异杂味等)。
+                                    2. **等级差异**: 指出不同等级原酒的典型缺陷差异。
+                                    3. **趋势对比**: 比较不同车间之间的问题严重程度。
+                                    4. **已知负面词库**: {", ".join(KNOWN_NEGATIVE_TERMS)} (参考)
+                                    
+                                    输出格式要求：
+                                    - 分维度（车间/等级）进行简练总结。
+                                    - 不要提供工艺改进建议，仅进行数据事实的陈述和对比。
+                                    - 使用 Markdown 格式。
+                                    """
+                                    
+                                    try:
+                                        from src.utils.ai_client import call_ai_analysis
+                                        analysis_result = call_ai_analysis(context_text, system_prompt)
+                                        cleaned_result = re.sub(r'<think>.*?</think>', '', analysis_result, flags=re.DOTALL).strip()
+                                        st.markdown(cleaned_result)
+                                    except ImportError:
+                                        st.error("无法加载 AI 客户端模块。")
+                                    except Exception as e:
+                                        st.error(f"分析出错: {e}")
+                            st.divider()
+                            st.subheader("🛑 负面评语挖掘 (全量词典)")
+                            st.info("AI 将扫描数据库中所有历史评语，自动识别并列出表示负面感官体验的词汇。")
+                            
+                            col_scan, col_ai = st.columns([1, 2])
+                            
+                            with col_scan:
+                                if st.button("🔍 1. 扫描全量评语词汇", type="primary", key="btn_neg_scan"):
+                                    with st.spinner("正在提取全量词汇..."):
+                                        try:
+                                            from src.data.query import get_all_quality_comments
+                                            import re
+                                            
+                                            raw_comments = get_all_quality_comments(db_url)
+                                            if raw_comments:
+                                                unique_terms = set()
+                                                for comment in raw_comments:
+                                                    if not comment: continue
+                                                    terms = re.split(r'[;,，；]', str(comment))
+                                                    for t in terms:
+                                                        t = t.strip()
+                                                        if t:
+                                                            unique_terms.add(t)
+                                                
+                                                sorted_terms = sorted(list(unique_terms))
+                                                st.session_state['neg_mining_terms'] = sorted_terms
+                                                st.success(f"扫描完成！共提取 {len(sorted_terms)} 个唯一词汇。")
+                                            else:
+                                                st.warning("暂无评语数据。")
+                                        except Exception as e:
+                                            st.error(f"扫描出错: {e}")
+                            if 'neg_mining_terms' in st.session_state:
+                                terms = st.session_state['neg_mining_terms']
+                                st.write(f"当前待分析词汇库: **{len(terms)}** 个")
+                                with st.expander("查看所有待分析词汇"):
+                                    st.write(", ".join(terms))
+                                
+                                if st.button("🧠 2. 启动 AI 负面词筛选", type="primary", key="btn_neg_ai"):
+                                    with st.spinner("AI 正在分析词义并筛选负面评价..."):
+                                        try:
+                                            from src.utils.ai_client import call_ai_analysis
+                                            import re
+                                            
+                                            term_list_str = ", ".join(terms)
+                                            known_terms_str = ", ".join(KNOWN_NEGATIVE_TERMS)
+                                            
+                                            neg_system_prompt = f"""
+                                            你是一位专业的白酒感官品评专家。
+                                            用户将提供一份白酒品评词汇列表。
+                                            
+                                            任务要求：
+                                            1. **识别负面评价**: 请从列表中筛选出所有明确表示负面感官体验（如异味、缺陷、口感差、外观浑浊等）的词汇。
+                                            2. **排除中性/正面评价**: 排除描述正常风格（如“浓郁”、“净”）或正面评价优点的词汇。
+                                            3. **分类输出**: 将筛选出的负面词汇按【外观】、【香气】、【口味】、【风格】分类列出。
+                                            4. **已知负面词库**: 以下词汇在系统中被定义为负面词，如果它们出现在待分析列表中，必须将其包含在结果中:
+                                            [{known_terms_str}]
+                                            
+                                            输出格式要求：
+                                            - 使用 Markdown 列表。
+                                            - 仅输出筛选后的结果，不要解释。
+                                            """
+                                            
+                                            analysis_result = call_ai_analysis(term_list_str, neg_system_prompt)
+                                            cleaned_result = re.sub(r'<think>.*?</think>', '', analysis_result, flags=re.DOTALL).strip()
+                                            
+                                            st.markdown("### 🚫 识别到的负面评语清单")
+                                            st.markdown(cleaned_result)
+                                        except Exception as e:
+                                            st.error(f"AI 分析出错: {e}")
+
+                            # Optional: Word Cloud or Bar Chart for top terms overall?
+                            # User asked for "Workshop & Grade" breakdown, table is best.
+                        else:
+                            st.info("降级数据中未发现有效评语。")
+                    else:
+                        st.info("当前筛选范围内无降级数据，无需分析评语。")
+                else:
+                    st.warning("未找到 'comments' 字段，无法进行评语分析。")
+            else:
+                st.error("数据缺失: 无法找到 rank 或 rating 字段，请检查数据库结构。")
+                            
+                st.divider()
+                st.subheader("📉 降级批次时间分布")
+                
+                # Filter Downgrades
+                downgrade_trend_df = df[df['is_downgrade']].copy()
+                
+                if not downgrade_trend_df.empty:
+                    # Convert to date
+                    downgrade_trend_df['date'] = pd.to_datetime(downgrade_trend_df['inspect_date']).dt.date
+                    
+                    # Aggregate Daily Counts by Rank (Global Filter applied)
+                    daily_counts = downgrade_trend_df.groupby(['date', 'rank']).size().reset_index(name='count')
+                    
+                    # Plot Bar Chart
+                    fig_trend = px.bar(
+                        daily_counts, 
+                        x='date', 
+                        y='count', 
+                        color='rank', 
+                        title="所选范围内各等级降级批次时间分布",
+                        labels={'date': '日期', 'count': '降级批次数量', 'rank': '初始级别'},
+                        range_x=[start_date, end_date]
+                    )
+                    fig_trend.update_layout(bargap=0.2)
+                    st.plotly_chart(fig_trend, use_container_width=True)
+                else:
+                    st.info("无降级数据，无法展示时间分布。")
+
+                
+                
+                st.divider()
+                st.subheader("🧪 降级批次理化指标分析")
+                st.info("对比 **降级批次** 与 **正常批次** 的关键理化指标差异，寻找潜在原因。")
+                
+                # Define Chemical Metrics
+                chem_metrics = {
+                    'ethyl_hexanoate': '己酸乙酯',
+                    'ethyl_lactate': '乳酸乙酯',
+                    'ethyl_acetate': '乙酸乙酯',
+                    'n_propanol': '正丙醇',
+                    'n_butanol': '正丁醇',
+                    'isoamyl_alcohol': '异戊醇',
+                    'ethyl_butyrate': '丁酸乙酯',
+                    'methanol': '甲醇',
+                    'sec_butanol': '仲丁醇',
+                    'isobutanol': '异丁醇',
+                    'cyclamate': '甜蜜素'
+                }
+                
+                # Filter valid columns
+                valid_chem_cols = {k: v for k, v in chem_metrics.items() if k in df.columns}
+                
+                if valid_chem_cols:
+                    
+                    # Default: All except Cyclamate
+                    default_metrics = [v for k, v in valid_chem_cols.items() if k != 'cyclamate']
+                    
+                    sel_metrics_labels = st.multiselect(
+                        "选择分析指标 (默认为除甜蜜素外的所有指标)", 
+                        list(valid_chem_cols.values()), 
+                        default=default_metrics,
+                        key="qa_chem_metric_multi"
+                    )
+                    
+                    if sel_metrics_labels:
+                         # Prepare Data
+                        import numpy as np
+                        df['status'] = np.where(df['is_downgrade'], '降级', '正常')
+                        
+                        # Map labels to col names
+                        sel_cols_map = {v: k for k, v in valid_chem_cols.items() if v in sel_metrics_labels}
+                        
+                        # Layout charts in 2 columns
+                        chart_cols = st.columns(2)
+                        
+                        for i, (label, col_name) in enumerate(sel_cols_map.items()):
+                            with chart_cols[i % 2]:
+                                fig_box = px.box(
+                                    df, 
+                                    x='workshop', 
+                                    y=col_name, 
+                                    color='status',
+                                    color_discrete_map={'降级': '#EF553B', '正常': '#636EFA'},
+                                    title=f"{label} 分布对比"
+                                )
+                                st.plotly_chart(fig_box, use_container_width=True)
+                        
+                        # Consolidated Stats Table
+                        with st.expander("查看详细统计数据 (平均值 ± 标准差)"):
+                            # We want a table: Workshop | Status | Metric 1 | Metric 2 ...
+                            # Or: Workshop | Metric | Normal Mean | Downgrade Mean ...
+                            # Let's try: Groupby [Workshop, Status]. Agg Mean/Std for all sel_cols.
+                            # Then pivot to wide format? it might be too wide.
+                            # Alternative: Melt -> Groupby -> PivotStatus.
+                            # Row: Workshop + Metric. Col: Normal (Mean±Std) | Downgrade (Mean±Std).
+                            
+                            stats_list = []
+                            for label, col_name in sel_cols_map.items():
+                                tmp = df.groupby(['workshop', 'status'])[col_name].agg(['mean', 'std', 'count']).reset_index()
+                                tmp['metric'] = label
+                                tmp['desc'] = tmp.apply(lambda x: f"{x['mean']:.2f}±{x['std']:.2f}", axis=1)
+                                stats_list.append(tmp[['workshop', 'status', 'metric', 'desc']])
+                            
+                            if stats_list:
+                                stats_all = pd.concat(stats_list)
+                                # Pivot: Index=[Workshop, Metric], Columns=[Status], Values=[desc]
+                                stats_pivot = stats_all.pivot(index=['workshop', 'metric'], columns='status', values='desc').fillna("-")
+                                st.dataframe(stats_pivot, use_container_width=True)
+                                
+                                st.divider()
+                                st.subheader("🧠 理化指标智能分析")
+                                if st.button("🤖 启动理化指标智能分析", type="primary", key="ai_chem_btn"):
+                                    with st.spinner("AI 正在分析理化指标差异..."):
+                                        import re
+                                        # Prepare Context
+                                        # stats_pivot has Workshop/Metric index + Normal/Downgrade cols
+                                        # Let's verify stats_pivot structure. It is multi-index on rows.
+                                        # Iterate rows
+                                        param_lines = []
+                                        
+                                        # Group by Workshop
+                                        for ws in stats_pivot.index.get_level_values('workshop').unique():
+                                            param_lines.append(f"【车间: {ws}】")
+                                            ws_data = stats_pivot.xs(ws, level='workshop') 
+                                            # ws_data index is metric
+                                            for metric_name, row in ws_data.iterrows():
+                                                normal_val = row.get('正常', 'N/A')
+                                                downgrade_val = row.get('降级', 'N/A')
+                                                param_lines.append(f"  - {metric_name}: 正常[{normal_val}] vs 降级[{downgrade_val}]")
+                                            param_lines.append("")
+                                            
+                                        context_text = "\n".join(param_lines)
+                                        
+                                        metrics_system_prompt = """
+                                        你是一位酿酒行业的质量数据分析专家。
+                                        用户将提供各车间正常批次与降级批次的理化指标对比数据（均值±标准差）。
+                                        
+                                        任务要求：
+                                        1. **差异分析**: 找出降级批次与正常批次差异最显著的指标（如数值明显偏低或偏高）。
+                                        2. **车间横向对比**: 分析不同车间的指标表现是否存在共性问题。
+                                        3. **注意**: 仅关注数据差异事实，**不需要**分析工艺原因或改进建议。
+                                        
+                                        输出格式要求：
+                                        - 分车间分析。
+                                        - 语言客观数据化。
+                                        - 使用 Markdown 格式。
+                                        """
+                                        
+                                        try:
+                                            from src.utils.ai_client import call_ai_analysis
+                                            analysis_result = call_ai_analysis(context_text, metrics_system_prompt)
+                                            cleaned_result = re.sub(r'<think>.*?</think>', '', analysis_result, flags=re.DOTALL).strip()
+                                            st.markdown(cleaned_result)
+                                        except Exception as e:
+                                            st.error(f"分析出错: {e}")
+                    else:
+                        st.info("请至少选择一个指标进行分析。")
+                else:
+                    st.warning("未找到相关的理化指标数据。")
+                
+                st.divider()
+                st.subheader("🛑 负面评语挖掘 (全量词典)")
+                st.info("AI 将扫描数据库中所有历史评语，自动识别并列出表示负面感官体验的词汇。")
+                
+                col_scan, col_ai = st.columns([1, 2])
+                
+                with col_scan:
+                    if st.button("🔍 1. 扫描全量评语词汇", type="primary", key="btn_neg_scan"):
+                        with st.spinner("正在提取全量词汇..."):
+                            try:
+                                from src.data.query import get_all_quality_comments
+                                import re
+                                
+                                raw_comments = get_all_quality_comments(db_url)
+                                if raw_comments:
+                                    unique_terms = set()
+                                    for comment in raw_comments:
+                                        if not comment: continue
+                                        terms = re.split(r'[;,，；]', str(comment))
+                                        for t in terms:
+                                            t = t.strip()
+                                            if t:
+                                                unique_terms.add(t)
+                                    
+                                    sorted_terms = sorted(list(unique_terms))
+                                    st.session_state['neg_mining_terms'] = sorted_terms
+                                    st.success(f"扫描完成！共提取 {len(sorted_terms)} 个唯一词汇。")
+                                else:
+                                    st.warning("暂无评语数据。")
+                            except Exception as e:
+                                st.error(f"扫描出错: {e}")
+
+                if 'neg_mining_terms' in st.session_state:
+                    terms = st.session_state['neg_mining_terms']
+                    st.write(f"当前待分析词汇库: **{len(terms)}** 个")
+                    with st.expander("查看所有待分析词汇"):
+                        st.write(", ".join(terms))
+                    
+                    if st.button("🧠 2. 启动 AI 负面词筛选", type="primary", key="btn_neg_ai"):
+                        with st.spinner("AI 正在分析词义并筛选负面评价..."):
+                            try:
+                                from src.utils.ai_client import call_ai_analysis
+                                import re
+                                
+                                term_list_str = ", ".join(terms)
+                                known_terms_str = ", ".join(KNOWN_NEGATIVE_TERMS)
+                                
+                                neg_system_prompt = f"""
+                                你是一位专业的白酒感官品评专家。
+                                用户将提供一份白酒品评词汇列表。
+                                
+                                任务要求：
+                                1. **识别负面评价**: 请从列表中筛选出所有明确表示负面感官体验（如异味、缺陷、口感差、外观浑浊等）的词汇。
+                                2. **排除中性/正面评价**: 排除描述正常风格（如“浓郁”、“净”）或正面评价优点的词汇。
+                                3. **分类输出**: 将筛选出的负面词汇按【外观】、【香气】、【口味】、【风格】分类列出。
+                                4. **已知负面词库**: 以下词汇在系统中被定义为负面词，如果它们出现在待分析列表中，必须将其包含在结果中:
+                                [{known_terms_str}]
+                                
+                                输出格式要求：
+                                - 使用 Markdown 列表。
+                                - 仅输出筛选后的结果，不要解释。
+                                """
+                                
+                                analysis_result = call_ai_analysis(term_list_str, neg_system_prompt)
+                                cleaned_result = re.sub(r'<think>.*?</think>', '', analysis_result, flags=re.DOTALL).strip()
+                                
+                                st.markdown("### 🚫 识别到的负面评语清单")
+                                st.markdown(cleaned_result)
+                            except Exception as e:
+                                st.error(f"AI 分析出错: {e}")
+
+    elif analysis_type == "质量数据管理":
+        from src.data.query import get_quality_data, delete_quality_data, delete_zero_quality_data, get_unique_quality_values
+        import datetime
+        
+        st.write("## 质量/品评数据管理 (透视表视图)")
+        
+        # --- Filters ---
+        st.sidebar.markdown("### 筛选条件")
+        
+        # Add Clean Button in Sidebar
+        st.sidebar.markdown("---")
+        if st.sidebar.button("🧹 清理全零及空值数据", help="删除所有理化指标均为0或空的无效记录"):
+            with st.spinner("正在清理..."):
+                del_count = delete_zero_quality_data(db_url)
+            if del_count >= 0:
+                st.sidebar.success(f"已清理 {del_count} 条无效记录")
+                st.rerun()
+            else:
+                st.sidebar.error("清理失败")
+        
+        try:
+            workshops = ["全部"] + get_unique_quality_values(db_url, "workshop")
+            ranks = ["全部"] + get_unique_quality_values(db_url, "rank")
+        except:
+            workshops, ranks = ["全部"], ["全部"]
+            
+        sel_ws = st.sidebar.selectbox("车间", workshops, key="qm_ws")
+        sel_rank = st.sidebar.selectbox("等级", ranks, key="qm_rank")
+        search_id = st.sidebar.text_input("搜索品评编号", key="qm_search")
+        
+        # --- Query ---
+        # Note: get_quality_data currently doesn't support date filtering params in signature, 
+        # but we can filter dataframe or update query loop later. For now, fetch limit=2000.
+        with st.spinner("正在加载数据..."):
+            df = get_quality_data(
+                db_url,
+                workshop=sel_ws,
+                rank=sel_rank,
+                sample_id=search_id,
+                limit=3000
+            )
+        
+        st.write(f"共找到 **{len(df)}** 条记录")
+        
+        # --- Display (Pivot View) ---
+        col_map = {
+            "workshop": "车间",
+            "sample_id": "品评编号",
+            "inspect_date": "检测日期",
+            "rank": "等级",
+            "rating": "评级",
+            "comments": "总评",
+            "methanol": "甲醇",
+            "ethyl_acetate": "乙酸乙酯",
+            "n_propanol": "正丙醇",
+            "sec_butanol": "仲丁醇",
+            "isobutanol": "异丁醇",
+            "n_butanol": "正丁醇",
+            "ethyl_butyrate": "丁酸乙酯",
+            "isoamyl_alcohol": "异戊醇",
+            "ethyl_lactate": "乳酸乙酯",
+            "ethyl_hexanoate": "己酸乙酯",
+            "cyclamate": "甜蜜素",
+            "created_at": "创建时间"
+        }
+        df_display = df.rename(columns=col_map)
+        
+        # Move Date to front if exists
+        cols = list(df_display.columns)
+        if "检测日期" in cols:
+            # Reorder: Workshop, SampleID, Date, Rank...
+            base_cols = ["车间", "品评编号", "检测日期", "等级", "评级", "总评"]
+            chem_cols = [c for c in cols if c not in base_cols and c != "id" and c != "创建时间"]
+            final_order = [c for c in base_cols if c in cols] + chem_cols + ["创建时间"]
+            # Filter cols that actually exist
+            final_order = [c for c in final_order if c in cols]
+            # Keep ID hidden but in df for delete
+            if "id" in cols:
+                # We can't put 'id' in displayed list if we use column config to hide it, OR just keep it in.
+                # Let's keep it in df but not in order list if needed?
+                # Actually st.dataframe handles hidden columns via config better.
+                pass
+            
+            df_display = df_display[final_order + (['id'] if 'id' in cols and 'id' not in final_order else [])]
+
+        # Column Config for Chemicals (Numbers)
+        chem_config = st.column_config.NumberColumn(format="%.4f")
+        
+        col_config = {
+            "检测日期": st.column_config.DateColumn("检测日期", format="YYYY-MM-DD"),
+            "创建时间": st.column_config.DatetimeColumn("创建时间", format="YYYY-MM-DD HH:mm"),
+            "甲醇": chem_config,
+            "乙酸乙酯": chem_config,
+            "正丙醇": chem_config,
+            "仲丁醇": chem_config,
+            "异丁醇": chem_config,
+            "正丁醇": chem_config,
+            "丁酸乙酯": chem_config,
+            "异戊醇": chem_config,
+            "乳酸乙酯": chem_config,
+            "己酸乙酯": chem_config,
+            "甜蜜素": st.column_config.NumberColumn(format="%.5f"), # Cyclamate might be small
+        }
+
+        event = st.dataframe(
+            df_display,
+            use_container_width=True,
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="multi-row",
+            column_config=col_config,
+            key="quality_grid"
+        )
+        
+        selected_rows = event.selection.rows
+        
+        # --- Delete Action ---
+        if selected_rows:
+            st.divider()
+            if st.button("🗑️ 批量删除选中记录", type="primary", key="btn_qual_del"):
+                ids_to_del = df.iloc[selected_rows]['id'].tolist()
+                if ids_to_del:
+                    with st.spinner("正在删除..."):
+                        res = delete_quality_data(db_url, ids_to_del)
+                    if res >= 0:
+                        st.success(f"已删除 {res} 条记录")
+                        st.rerun()
+                    else:
+                        st.error("删除失败")
 
     elif analysis_type == "车间报警画像":
         from src.data.query import get_workshop_stats, get_unique_values, get_alert_details, get_parameter_daily_trends, delete_alerts
@@ -850,6 +3160,49 @@ elif selection == "数据分析":
                 else:
                     st.info("暂无数据。")
 
+    elif analysis_type == "检验标准管理":
+        from src.data.specs import get_all_specs, update_specs_from_df
+        
+        st.write("## ⚙️ 检验标准管理")
+        st.info("在此页面您可以直接修改各项指标的规格上限 (USL) 和下限 (LSL)。修改后请点击“保存更改”按钮。")
+        
+        # Load Data
+        df = get_all_specs(db_url)
+        
+        if not df.empty:
+            # Drop Updated At for display clarity or keep it read-only
+            # Allow editing lsl and usl
+            
+            # Configure Column Config
+            column_config = {
+                "lsl": st.column_config.NumberColumn("规格下限 (LSL)", format="%.2f", step=0.01),
+                "usl": st.column_config.NumberColumn("规格上限 (USL)", format="%.2f", step=0.01),
+                "metric_label": st.column_config.TextColumn("指标名称", disabled=True),
+                "stage": st.column_config.TextColumn("阶段 (entry/exit)", disabled=True),
+                "metric_col": st.column_config.TextColumn("内部字段", disabled=True),
+                "id": st.column_config.NumberColumn("ID", disabled=True),
+                "updated_at": st.column_config.DatetimeColumn("最后更新时间", disabled=True, format="YYYY-MM-DD HH:mm")
+            }
+            
+            edited_df = st.data_editor(
+                df,
+                column_config=column_config,
+                use_container_width=True,
+                hide_index=True,
+                num_rows="fixed",
+                key="specs_editor"
+            )
+            
+            if st.button("💾 保存更改", type="primary"):
+                try:
+                    update_specs_from_df(db_url, edited_df)
+                    st.success("✅ 设置已保存！新标准将立即生效。")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"保存失败: {e}")
+        else:
+            st.error("未能加载规格数据，请检查数据库连接。")
+            
     else:
         st.info("更多分析模块即将上线...")
 
