@@ -21,8 +21,10 @@ elif selection == "上传数据":
     
     st.write("## 数据上传中心")
     
-    upload_type = st.selectbox("选择数据类型", ["报警数据", "窖池检验数据", "质量检验数据(品评)"])
-    
+    upload_type = st.selectbox(
+        "选择数据类型",
+        ["报警数据", "窖池检验数据", "质量检验数据(品评)", "馏酒数据", "甑锅生产数据", "车间排次时间设定"]
+    )
     st.subheader(f"上传{upload_type}")
     uploaded_file = st.file_uploader("只支持 Excel 文件 (.xlsx)", type=['xlsx'], key="main_uploader")
     
@@ -53,6 +55,26 @@ elif selection == "上传数据":
                     count = load_quality_from_excel(save_path, db_url)
                     st.success(f"成功加载 {count} 条品评/质量检验记录！")
                     
+                elif upload_type == "馏酒数据":
+                    from src.data.ingest_distillation import load_distillation_data_from_excel
+                    count = load_distillation_data_from_excel(save_path, db_url)
+                    st.success(f"成功加载 {count} 条馏酒记录！")
+                    
+                elif upload_type == "甑锅生产数据":
+                    from src.data.ingest_pot_production import load_pot_production_from_excel
+                    success, message, count = load_pot_production_from_excel(db_url, uploaded_file)
+                    if success:
+                        st.success(f"{message} - 共 {count} 条记录")
+                    else:
+                        st.error(message)
+                elif upload_type == "车间排次时间设定":
+                    from src.data.ingest_workshop_schedule import load_workshop_schedule_from_excel
+                    success, message, count = load_workshop_schedule_from_excel(db_url, uploaded_file)
+                    if success:
+                        st.success(f"{message} - 共 {count} 条记录")
+                    else:
+                        st.error(message)
+                    
         except Exception as e:
             st.error(f"处理失败: {e}")
 
@@ -67,7 +89,7 @@ elif selection == "数据分析":
     except Exception as e:
         print(f"Init specs failed: {e}")
 
-    analysis_type = st.sidebar.radio("分析类型", ["报警详情分析", "车间报警画像", "多车间对比分析", "多车间报警统计分析", "窖池入池分析", "窖池出池分析", "质量数据分析", "窖池数据管理", "质量数据管理", "检验标准管理", "敬请期待..."], index=6)
+    analysis_type = st.sidebar.radio("分析类型", ["报警详情分析", "车间报警画像", "多车间对比分析", "多车间报警统计分析", "车间综合对比", "窖池入池分析", "窖池出池分析", "质量数据分析", "馏酒数据分析", "甑锅生产数据分析", "甑锅生产数据查询", "窖池数据管理", "质量数据管理", "检验标准管理", "敬请期待..."], index=9)
     
     db_url = "postgresql://admin:password@localhost:5433/winery_db"
     
@@ -336,6 +358,1083 @@ elif selection == "数据分析":
                             st.rerun()
                         else:
                             st.error("删除失败")
+    elif analysis_type == "车间综合对比":
+        st.title("🏭 车间综合对比")
+        st.info("在一个页面对比多个车间的：报警信息、窖池入池、出池及质量检验全链路数据。")
+        
+        import re
+
+        def parse_alert_content_values(content):
+            """
+            Extract Measured and Standard values from alert content.
+            Format: "当前值19.2min(范围：≥30min)"
+            Returns: (Measured, Standard)
+            """
+            if not isinstance(content, str):
+                return None, None
+            
+            # Regex handles:
+            # "当前值" prefix
+            # Group 1: Value (lazy match until paren)
+            # Paren (English or Chinese)
+            # "范围" and Colon (English or Chinese)
+            # Group 2: Standard (lazy match until closing paren)
+            # Closing Paren
+            pattern = r"当前值(.*?)[(（]范围[:：](.*?)[)）]"
+            match = re.search(pattern, content)
+            if match:
+                val = match.group(1).strip()
+                std = match.group(2).strip()
+                
+                # Format: Insert space between Number and Unit if needed (e.g. 19.2min -> 19.2 min)
+                val = re.sub(r'(\d)([a-zA-Z])', r'\1 \2', val)
+                
+                return val, std
+            return None, None
+
+        from src.utils.workshop_utils import get_sorted_workshops
+        from src.data.query import get_alert_details
+        import datetime
+        import pandas as pd
+        import numpy as np
+        
+        # --- Filters ---
+        st.sidebar.markdown("### 筛选条件")
+        
+        # 1. Date Range
+        today = datetime.date.today()
+        start_date = st.sidebar.date_input("开始日期", datetime.date(2025, 9, 1))
+        end_date = st.sidebar.date_input("结束日期", datetime.date(2025, 12, 14))
+        
+        # 2. Workshops (Sorted)
+        try:
+            workshops = get_sorted_workshops(db_url)
+        except Exception:
+            workshops = []
+        
+        if not workshops:
+            st.error("无法获取车间列表。")
+        else:
+            # Multi-select for workshops
+            target_defaults = ["三车间", "四车间", "五车间", "六车间"]
+            default_ws = [w for w in target_defaults if w in workshops]
+            if not default_ws:
+                 default_ws = workshops[:2] if len(workshops) >= 2 else workshops
+            
+            selected_workshops = st.sidebar.multiselect("选择车间 (可多选)", workshops, default=default_ws)
+            
+            if not selected_workshops:
+                st.warning("请至少选择一个车间进行分析。")
+            else:
+                st.subheader(f"当前对比对象: {', '.join(selected_workshops)}")
+                
+                # 1. Alarm Info
+                st.markdown("### 1️⃣ 报警信息综合对比")
+                with st.expander("查看报警对比详情 (3天周期报警量)", expanded=True):
+                    # Fetch Data
+                    with st.spinner("正在加载报警数据..."):
+                        # Ensure get_alert_details supports "All" or similar logic. 
+                        # Assuming "All" works based on previous code usage
+                        df_alerts = get_alert_details(
+                            db_url, 
+                            workshop="All", 
+                            start_date=start_date, 
+                            end_date=end_date
+                        )
+                    
+                    if not df_alerts.empty:
+                        # Filter Selected
+                        mask = df_alerts['workshop'].isin(selected_workshops)
+                        filtered_alerts = df_alerts[mask].copy()
+                        
+                        if not filtered_alerts.empty:
+                            filtered_alerts['date'] = pd.to_datetime(filtered_alerts['alert_time'])
+                            
+                            # Group by Workshop & 3D
+                            grouped = filtered_alerts.groupby(['workshop', pd.Grouper(key='date', freq='3D')]).size().reset_index(name='count')
+                            
+                            # Pivot (Index=Date, Col=Workshop)
+                            pivot_df = grouped.pivot(index='date', columns='workshop', values='count').fillna(0).astype(int)
+                            
+                            # Sort Columns
+                            final_cols = [w for w in selected_workshops if w in pivot_df.columns]
+                            pivot_df = pivot_df[final_cols]
+                            
+                            # --- Chart Data (Numeric, for Plot) ---
+                            chart_df = pivot_df.copy()
+                            chart_df.index = chart_df.index.strftime('%Y-%m-%d')
+                            
+                            # --- Table Data (With Growth & Totals) ---
+                            table_df = pivot_df.copy()
+                            # 1. Row Total
+                            table_df['合计'] = table_df.sum(axis=1)
+                            
+                            # 2. Calculate Growth
+                            # Use float for growth calc
+                            growth_vals = table_df.pct_change() * 100
+                            
+                            # 3. Interleave Columns
+                            combined_df = pd.DataFrame(index=table_df.index)
+                            
+                            for col in table_df.columns:
+                                combined_df[col] = table_df[col]
+                                growth_col = f"{col} 环比"
+                                # Format: +10%, -5%
+                                combined_df[growth_col] = growth_vals[col].fillna(0).apply(lambda x: f"{x:+.0f}%" if pd.notnull(x) and x !=0 and abs(x)!=np.inf else "-")
+                                # Fix first row manually to "-" later or accept fills. 
+                                # pct_change([0, 10]) -> inf. Handle inf?
+                                # If prev is 0, growth is inf. Display as "+∞" or "-"?
+                                # Let's show "New" or just "-". Standard is "-" for divide by zero usually in summary.
+                            
+                            # Handle First Row Growth explicitly (always -)
+                            # And Handle Divide by Zero (infs)
+                            # Actually iterating is cleaner for formatted strings
+                            
+                            # Let's fix combined_df growth columns
+                            for col in table_df.columns:
+                                growth_col = f"{col} 环比"
+                                # Re-apply logic tailored to rows
+                                # Explicit loop for safety with Inf/NaN
+                                new_col_vals = []
+                                series = table_df[col]
+                                for i in range(len(series)):
+                                    if i == 0:
+                                        new_col_vals.append("-")
+                                    else:
+                                        prev = series.iloc[i-1]
+                                        curr = series.iloc[i]
+                                        if prev == 0:
+                                            val = "New" if curr > 0 else "-"
+                                        else:
+                                            pct = (curr - prev) / prev * 100
+                                            val = f"{pct:+.0f}%"
+                                        new_col_vals.append(val)
+                                combined_df[growth_col] = new_col_vals
+
+                            # 4. Column Totals (Bottom Row)
+                            sum_row = table_df.sum()
+                            combined_df.index = combined_df.index.strftime('%Y-%m-%d')
+                            
+                            total_row_data = {}
+                            for col in table_df.columns:
+                                total_row_data[col] = int(sum_row[col])
+                                total_row_data[f"{col} 环比"] = "-"
+                            
+                            total_row_df = pd.DataFrame([total_row_data], index=["总计"])
+                            final_display_df = pd.concat([combined_df, total_row_df])
+
+                            st.subheader("📊 各车间分时段报警统计表")
+                            
+                            event_trend = st.dataframe(
+                                final_display_df, 
+                                use_container_width=True,
+                                on_select="rerun",
+                                selection_mode="single-cell"
+                            )
+                            st.caption("ℹ️ 统计口径: 每3天为一个统计周期。点击表格数字可查看该时段详细报警记录。")
+                            
+                            # Handle Selection
+                            sel_ws_trend = None
+                            sel_date_str = None
+                            
+                            if event_trend and event_trend.selection:
+                                if hasattr(event_trend.selection, "cells") and len(event_trend.selection.cells) > 0:
+                                    cell = event_trend.selection.cells[0]
+                                    r_idx = cell[0]
+                                    col_name = cell[1]
+                                    
+                                    if 0 <= r_idx < len(final_display_df):
+                                        sel_date_str = final_display_df.index[r_idx]
+                                        # Clean column name (remove " 环比")
+                                        sel_ws_trend = col_name.replace(" 环比", "").strip()
+                                        
+                                        if sel_date_str == "总计" or sel_ws_trend == "合计" or sel_ws_trend == "总计":
+                                            sel_ws_trend = None
+                            
+                            if sel_ws_trend and sel_date_str:
+                                try:
+                                    start_dt = pd.to_datetime(sel_date_str)
+                                    end_dt = start_dt + pd.Timedelta(days=3)
+                                    
+                                    st.markdown(f"#### 🔎 周期详情: {sel_ws_trend} ({start_dt.strftime('%m-%d')} 至 {(end_dt - pd.Timedelta(days=1)).strftime('%m-%d')})")
+                                    
+                                    mask_trend = (
+                                        (filtered_alerts['workshop'] == sel_ws_trend) & 
+                                        (pd.to_datetime(filtered_alerts['alert_time']) >= start_dt) & 
+                                        (pd.to_datetime(filtered_alerts['alert_time']) < end_dt)
+                                    )
+                                    trend_detail_df = filtered_alerts[mask_trend].copy()
+                                    
+                                    if not trend_detail_df.empty:
+                                        # Apply value extraction
+                                        extracted = trend_detail_df['alert_content'].apply(parse_alert_content_values)
+                                        trend_detail_df['measured_val'] = [x[0] if x else None for x in extracted]
+                                        trend_detail_df['standard_val'] = [x[1] if x else None for x in extracted]
+
+                                        display_cols = ['workshop', 'alert_time', 'alert_parameter', 'alert_content', 'measured_val', 'standard_val', 'handled_by', 'handle_content']
+                                        # Ensure columns exist
+                                        final_cols = [c for c in display_cols if c in trend_detail_df.columns]
+                                        display_df = trend_detail_df[final_cols].copy()
+                                        
+                                        rename_map = {
+                                            'workshop': '车间号', 
+                                            'alert_time': '报警日期', 
+                                            'alert_parameter': '报警类别',
+                                            'alert_content': '报警信息', 
+                                            'measured_val': '采集值',
+                                            'standard_val': '标准值',
+                                            'handled_by': '处理人', 
+                                            'handle_content': '处理内容'
+                                        }
+                                        display_df = display_df.rename(columns=rename_map)
+                                        
+                                        # Format Date for Table
+                                        if '报警日期' in display_df.columns:
+                                            display_df['报警日期'] = pd.to_datetime(display_df['报警日期']).dt.strftime('%m-%d %H:%M')
+                                        st.table(display_df.sort_values('报警日期', ascending=False).fillna(""))
+                                    else:
+                                        st.info("该时段无详细报警记录 (可能是历史数据清洗原因)。")
+                                except Exception:
+                                    pass # Ignore parsing errors for non-date rows if any
+                            
+                            st.subheader("📈 报警趋势对比图")
+                            
+                            import plotly.express as px
+                            
+                            # Calculate global Max Y for consistent scaling across charts
+                            max_val = chart_df.max().max() if not chart_df.empty else 0
+                            y_upper = max_val * 1.1 if max_val > 0 else 10
+                            
+                            # Display separate chart for each workshop (Grid Layout: 2 per row)
+                            for i in range(0, len(selected_workshops), 2):
+                                cols = st.columns(2)
+                                batch_ws = selected_workshops[i:i+2]
+                                
+                                for j, ws in enumerate(batch_ws):
+                                    with cols[j]:
+                                        if ws in chart_df.columns:
+                                            # Prepare data
+                                            ws_data = chart_df[[ws]].reset_index()
+                                            ws_data.columns = ['date', 'count']
+                                            
+                                            fig = px.bar(
+                                                ws_data,
+                                                x='date',
+                                                y='count',
+                                                title=f"📊 {ws}",
+                                                labels={'count': '报警次数', 'date': '统计周期'},
+                                                height=300,
+                                                text='count'
+                                            )
+                                            
+                                            # Configure Layout with shared Y-axis range
+                                            fig.update_layout(
+                                                yaxis_range=[0, y_upper],
+                                                yaxis_title="报警次数",
+                                                xaxis_title=None,
+                                                margin=dict(l=20, r=20, t=30, b=20)
+                                            )
+                                            fig.update_traces(textposition='outside')
+                                            
+                                            st.plotly_chart(fig, use_container_width=True, key=f"trend_{ws}")
+                            
+                            st.divider()
+                            st.subheader("📊 各车间预警参数类别分析")
+                            
+                            if 'alert_parameter' in filtered_alerts.columns:
+                                # Group by Workshop & Parameter
+                                param_grouped = filtered_alerts.groupby(['workshop', 'alert_parameter']).size().reset_index(name='count')
+                                
+                                # Create Stacked Bar Chart
+                                # X = Workshop, Y = Count, Color = Parameter
+                                fig_param = px.bar(
+                                    param_grouped,
+                                    x='workshop',
+                                    y='count',
+                                    color='alert_parameter',
+                                    title="各车间预警参数分布 (堆叠图)",
+                                    labels={'workshop': '车间', 'count': '报警次数', 'alert_parameter': '预警参数'},
+                                    text='count'
+                                )
+                                fig_param.update_layout(xaxis_title="车间", yaxis_title="报警次数", barmode='stack')
+                                fig_param.update_traces(textposition='inside', insidetextanchor='middle')
+                                
+                                st.plotly_chart(fig_param, use_container_width=True, key="param_dist")
+                                
+                                st.markdown("#### 📄 参数分布详细数据")
+                                # Pivot for readable table
+                                pivot_param = param_grouped.pivot(index='alert_parameter', columns='workshop', values='count').fillna(0).astype(int)
+                                # Sort columns
+                                final_cols_param = [w for w in selected_workshops if w in pivot_param.columns]
+                                pivot_param = pivot_param[final_cols_param]
+                                
+                                # Add Total
+                                pivot_param['合计'] = pivot_param.sum(axis=1)
+                                # Add Total Row
+                                sum_row = pivot_param.sum()
+                                pivot_param.loc['总计'] = sum_row
+                                
+                                event = st.dataframe(
+                                    pivot_param, 
+                                    use_container_width=True,
+                                    on_select="rerun",
+                                    selection_mode="single-cell"
+                                )
+                                
+                                selected_param = None
+                                selected_ws_col = None
+                                
+                                if event and event.selection:
+                                    # Handle 'cells' (from single-cell mode)
+                                    if hasattr(event.selection, "cells") and len(event.selection.cells) > 0:
+                                        cell = event.selection.cells[0]
+                                        row_idx = cell[0]
+                                        selected_ws_col = cell[1] # Column name
+                                        if 0 <= row_idx < len(pivot_param):
+                                            selected_param = pivot_param.index[row_idx]
+                                    
+                                    # Handle 'rows'/'columns' (legacy or other modes)
+                                    elif len(event.selection.rows) > 0 and len(event.selection.columns) > 0:
+                                        row_idx = event.selection.rows[0]
+                                        col_idx = event.selection.columns[0]
+                                        selected_param = pivot_param.index[row_idx]
+                                        selected_ws_col = pivot_param.columns[col_idx]
+
+                                if selected_param and selected_ws_col:
+                                    
+                                    # Handle Total/Sum columns/rows gracefully
+                                    if selected_param == "总计" or selected_ws_col == "合计":
+                                        st.info("ℹ️ 请选择具体的 '车间—参数' 单元格以查看详情 (不支持合计行/列)。")
+                                    else:
+                                        st.markdown(f"#### 🔍 钻取分析: {selected_ws_col} - {selected_param}")
+                                        
+                                        # Filter Data matching Workshop and Parameter
+                                        drill_df = filtered_alerts[
+                                            (filtered_alerts['workshop'] == selected_ws_col) & 
+                                            (filtered_alerts['alert_parameter'] == selected_param)
+                                        ].copy()
+                                        
+                                        if not drill_df.empty:
+                                            # 1. Timeline Chart (Bar) - Daily
+                                            drill_df['date_day'] = pd.to_datetime(drill_df['alert_time']).dt.date
+                                            daily_counts = drill_df.groupby('date_day').size().reset_index(name='count')
+                                            
+                                            fig_drill = px.bar(
+                                                daily_counts,
+                                                x='date_day',
+                                                y='count',
+                                                title=f"📅 每日报警趋势 ({selected_param})",
+                                                labels={'count': '报警次数', 'date_day': '日期'},
+                                                height=300
+                                            )
+                                            st.plotly_chart(fig_drill, use_container_width=True, key=f"drill_{selected_ws_col}_{selected_param}")
+                                            
+                                            # 2. Detailed Table
+                                            st.markdown("##### 📋 详细报警记录列表")
+                                            
+                                            # Apply value extraction
+                                            extracted = drill_df['alert_content'].apply(parse_alert_content_values)
+                                            drill_df['measured_val'] = [x[0] if x else None for x in extracted]
+                                            drill_df['standard_val'] = [x[1] if x else None for x in extracted]
+                                            
+                                            # Select relevant columns
+                                            display_cols = ['workshop', 'alert_time', 'alert_parameter', 'alert_content', 'measured_val', 'standard_val', 'handled_by', 'handle_content']
+                                            final_cols = [c for c in display_cols if c in drill_df.columns]
+                                            
+                                            display_df = drill_df[final_cols].copy()
+                                            rename_map = {
+                                                'workshop': '车间号', 
+                                                'alert_time': '报警日期', 
+                                                'alert_parameter': '报警类别',
+                                                'alert_content': '报警信息', 
+                                                'measured_val': '采集值',
+                                                'standard_val': '标准值',
+                                                'handled_by': '处理人', 
+                                                'handle_content': '处理内容'
+                                            }
+                                            display_df = display_df.rename(columns=rename_map)
+                                            
+                                            # Format Date for Table
+                                            if '报警日期' in display_df.columns:
+                                                display_df['报警日期'] = pd.to_datetime(display_df['报警日期']).dt.strftime('%m-%d %H:%M')
+                                            
+                                            st.table(display_df.sort_values('报警日期', ascending=False).fillna(""))
+                                        else:
+                                            st.warning("未找到相关详细记录。")
+                            else:
+                                st.warning("数据中缺失 'alert_parameter' 字段，无法进行参数类别分析。")
+                        else:
+                            st.info(f"所选车间在 {start_date} 至 {end_date} 期间无报警数据。")
+                    else:
+                        st.info("暂无任何报警数据。")
+                
+                st.divider()
+                
+                # 2. Pit Entry Info
+                st.markdown("### 2️⃣ 窖池入池对比")
+                # Fetch Pit Entry Data
+                with st.spinner("正在加载入池检验数据..."):
+                    try:
+                        # Construct Query
+                        pe_query = """
+                            SELECT workshop, AVG(starch) as avg_starch, AVG(moisture) as avg_moisture, AVG(total_acidity) as avg_acidity
+                            FROM pit_inspection
+                            WHERE type = '入池'
+                            AND inspect_date >= :start
+                            AND inspect_date <= :end
+                        """
+                        # Convert dates to string/date objects if needed, assuming start_date/end_date are date objects
+                        params_pe = {'start': start_date, 'end': end_date}
+                        
+                        if selected_workshops:
+                            pe_query += " AND workshop IN :workshops"
+                            params_pe['workshops'] = tuple(selected_workshops)
+                            
+                        pe_query += " GROUP BY workshop ORDER BY workshop"
+                        
+                        from sqlalchemy import create_engine, text
+                        import plotly.graph_objects as go
+                        
+                        pe_engine = create_engine(db_url)
+                        
+                        pe_df = pd.read_sql(text(pe_query), pe_engine, params=params_pe)
+                        
+                        if not pe_df.empty:
+                            # 1. Radar Charts
+                            with st.expander("📊 入池关键指标雷达图 (已归一化，最大值为1)", expanded=True):
+                                # Calculate Max for Normalization
+                                max_starch = pe_df['avg_starch'].max() or 1
+                                max_moisture = pe_df['avg_moisture'].max() or 1
+                                max_acidity = pe_df['avg_acidity'].max() or 1
+                                
+                                # Radar Chart Columns
+                                cols = st.columns(len(selected_workshops))
+                                
+                                for idx, row in pe_df.iterrows():
+                                    ws_name = row['workshop']
+                                    
+                                    col_idx = 0
+                                    if ws_name in selected_workshops:
+                                         col_idx = selected_workshops.index(ws_name)
+                                    
+                                    with cols[col_idx]:
+                                        
+                                        # Normalize
+                                        val_starch = row['avg_starch']
+                                        val_moisture = row['avg_moisture']
+                                        val_acidity = row['avg_acidity']
+                                        
+                                        # Display Values above chart
+                                        st.markdown(
+                                            f"""
+                                            <div style="text-align: center; font-size: 0.85em; margin-bottom: 5px; color: #555;">
+                                                <b>淀粉:</b> {val_starch:.1f} | 
+                                                <b>水分:</b> {val_moisture:.1f} | 
+                                                <b>酸度:</b> {val_acidity:.2f}
+                                            </div>
+                                            """,
+                                            unsafe_allow_html=True
+                                        )
+
+                                        fig_radar = go.Figure()
+
+                                        norm_starch = val_starch / max_starch if max_starch > 0 else 0
+                                        norm_moisture = val_moisture / max_moisture if max_moisture > 0 else 0
+                                        norm_acidity = val_acidity / max_acidity if max_acidity > 0 else 0
+                                        
+                                        categories = ['淀粉', '含水率', '酸度']
+                                        r_vals = [norm_starch, norm_moisture, norm_acidity]
+                                        r_vals += [r_vals[0]]
+                                        
+                                        theta_vals = categories + [categories[0]]
+                                        
+                                        # For hover: Original Values
+                                        hover_vals = [val_starch, val_moisture, val_acidity]
+                                        hover_vals += [hover_vals[0]]
+                                        
+                                        fig_radar.add_trace(go.Scatterpolar(
+                                            r=r_vals,
+                                            theta=theta_vals,
+                                            fill='toself',
+                                            name=ws_name,
+                                            line_color='#1E88E5',
+                                            customdata=hover_vals,
+                                            hovertemplate="%{theta}: <b>%{customdata:.2f}</b><extra></extra>" 
+                                        ))
+                                        
+                                        fig_radar.update_layout(
+                                            polar=dict(
+                                                radialaxis=dict(
+                                                    visible=True,
+                                                    range=[0, 1.05] # Slightly above 1 for spacing
+                                                )
+                                            ),
+                                            title=dict(
+                                                text=f"{ws_name}",
+                                                x=0.5,
+                                                font=dict(size=14)
+                                            ),
+                                            height=300,
+                                            margin=dict(l=30, r=30, t=40, b=30),
+                                            showlegend=False
+                                        )
+                                        
+                                        st.plotly_chart(fig_radar, use_container_width=True, key=f"radar_{ws_name}")
+
+                            # 2. Pivot Table
+                            with st.expander("📋 数据明细对比表", expanded=True):
+                                try:
+                                    # pe_df cols: workshop, avg_starch, avg_moisture, avg_acidity
+                                    # Check if empty calculated above
+                                    pivot_data = pe_df.set_index('workshop')[['avg_starch', 'avg_moisture', 'avg_acidity']].T
+                                    pivot_data.index = ['淀粉', '含水率', '酸度']
+                                    
+                                    st.dataframe(
+                                        pivot_data.style.format("{:.2f}"), 
+                                        use_container_width=True
+                                    )
+                                except Exception as e:
+                                    st.error(f"生成对比表失败: {e}")
+
+                            # 3. Trend Charts
+                            with st.expander("📈 每日指标中位数趋势", expanded=True):
+                                # Trend Analysis
+                                with st.spinner("正在加载每日趋势数据..."):
+                                    try:
+                                        # Query Raw Data for Median Calculation
+                                        trend_query = """
+                                            SELECT inspect_date, workshop, starch, moisture, total_acidity 
+                                            FROM pit_inspection 
+                                            WHERE type = '入池'
+                                            AND inspect_date >= :start AND inspect_date <= :end
+                                        """
+                                        params_trend = {'start': start_date, 'end': end_date}
+                                        
+                                        if selected_workshops:
+                                            trend_query += " AND workshop IN :workshops"
+                                            params_trend['workshops'] = tuple(selected_workshops)
+                                            
+                                        trend_query += " ORDER BY inspect_date"
+                                        
+                                        raw_trend_df = pd.read_sql(text(trend_query), pe_engine, params=params_trend)
+                                        
+                                        if not raw_trend_df.empty:
+                                            # Calculate Median per Day per Workshop
+                                            daily_median = raw_trend_df.groupby(['inspect_date', 'workshop'])[['starch', 'moisture', 'total_acidity']].median().reset_index()
+                                            
+                                            # Workshop Filter for Trends
+                                            trend_workshops = st.multiselect(
+                                                "选择趋势对比车间", 
+                                                options=selected_workshops, 
+                                                default=selected_workshops,
+                                                key="trend_ws_select"
+                                            )
+                                            
+                                            if trend_workshops:
+                                                # Filter Data
+                                                chart_df = daily_median[daily_median['workshop'].isin(trend_workshops)]
+                                                
+                                                # Create 3 Line Charts - Stacked Vertically
+                                                # Compact layout
+                                                common_layout = dict(
+                                                    height=280,
+                                                    margin=dict(l=20, r=20, t=30, b=10),
+                                                )
+                                                
+                                                fig_t1 = px.line(chart_df, x='inspect_date', y='starch', color='workshop', markers=True, title="每日淀粉中位数走势")
+                                                fig_t1.update_layout(**common_layout, yaxis_title="淀粉", xaxis_title=None)
+                                                st.plotly_chart(fig_t1, use_container_width=True)
+                                                
+                                                fig_t2 = px.line(chart_df, x='inspect_date', y='moisture', color='workshop', markers=True, title="每日水分中位数走势")
+                                                fig_t2.update_layout(**common_layout, yaxis_title="含水率", xaxis_title=None)
+                                                st.plotly_chart(fig_t2, use_container_width=True)
+                                                
+                                                fig_t3 = px.line(chart_df, x='inspect_date', y='total_acidity', color='workshop', markers=True, title="每日酸度中位数走势")
+                                                fig_t3.update_layout(**common_layout, yaxis_title="酸度", xaxis_title=None)
+                                                st.plotly_chart(fig_t3, use_container_width=True)
+
+                                            else:
+                                                st.info("请选择至少一个车间进行对比。")
+                                        else:
+                                            st.info("无每日明细数据。")
+                                            
+                                    except Exception as e:
+                                        st.error(f"加载趋势数据失败: {e}")
+
+                            # 4. Interval Distribution
+                            with st.expander("📊 各指标区间分布占比 (8区间)", expanded=True):
+                                with st.spinner("正在计算区间分布..."):
+                                    try:
+                                        # Query Raw Data (Re-using similar logic but focused on distribution columns)
+                                        dist_query = """
+                                            SELECT workshop, starch, moisture, total_acidity 
+                                            FROM pit_inspection 
+                                            WHERE type = '入池'
+                                            AND inspect_date >= :start AND inspect_date <= :end
+                                        """
+                                        params_dist = {'start': start_date, 'end': end_date}
+                                        
+                                        if selected_workshops:
+                                            dist_query += " AND workshop IN :workshops"
+                                            params_dist['workshops'] = tuple(selected_workshops)
+                                            
+                                        raw_dist_df = pd.read_sql(text(dist_query), pe_engine, params=params_dist)
+                                        
+                                        if not raw_dist_df.empty:
+                                            import numpy as np
+                                            
+                                            # Helper for plotting
+                                            def plot_interval_distribution(metric, title, unit="", col_container=None):
+                                                # Ensure numeric
+                                                raw_dist_df[metric] = pd.to_numeric(raw_dist_df[metric], errors='coerce')
+                                                valid_df = raw_dist_df.dropna(subset=[metric]).copy()
+                                                if valid_df.empty: 
+                                                    if col_container: col_container.info(f"{title}: 无有效数据")
+                                                    return
+                                                
+                                                min_v = valid_df[metric].min()
+                                                max_v = valid_df[metric].max()
+                                                
+                                                if min_v == max_v:
+                                                    if col_container: col_container.info(f"{title}: 数据单一 (Val: {min_v})")
+                                                    return
+
+                                                # 8 Bins
+                                                bins = np.linspace(min_v, max_v, 9)
+                                                # Create labels "min-max"
+                                                labels = [f"{bins[i]:.2f}-{bins[i+1]:.2f}" for i in range(8)]
+                                                
+                                                valid_df[f'{metric}_bin'] = pd.cut(valid_df[metric], bins=bins, labels=labels, include_lowest=True)
+                                                
+                                                # Calc Percentage
+                                                dist_data = valid_df.groupby(['workshop', f'{metric}_bin'], observed=False).size().reset_index(name='count')
+                                                ws_counts = dist_data.groupby('workshop')['count'].transform('sum')
+                                                dist_data['percentage'] = (dist_data['count'] / ws_counts * 100).fillna(0)
+                                                
+                                                # Pivot: Rows=Bin, Cols=Workshop
+                                                pivot_dist = dist_data.pivot_table(
+                                                    index=f'{metric}_bin', 
+                                                    columns='workshop', 
+                                                    values='percentage', 
+                                                    fill_value=0
+                                                )
+                                                
+                                                # Heatmap Style
+                                                styled_df = pivot_dist.style.format("{:.1f}%").background_gradient(cmap="YlGnBu", axis=None)
+                                                
+                                                if col_container:
+                                                    col_container.markdown(f"**{title}**")
+                                                    col_container.dataframe(styled_df, use_container_width=True)
+                                                else:
+                                                    st.markdown(f"**{title}**")
+                                                    st.dataframe(styled_df, use_container_width=True)
+
+                                            # Display side by side
+                                            d_cols = st.columns(3)
+                                            plot_interval_distribution('starch', '淀粉分布', '', d_cols[0])
+                                            plot_interval_distribution('moisture', '水分分布', '%', d_cols[1])
+                                            plot_interval_distribution('total_acidity', '酸度分布', '', d_cols[2])
+                                                
+                                        else:
+                                            st.info("无数据用于分布分析。")
+                                            
+                                    except Exception as e:
+                                        st.error(f"加载分布数据失败: {e}")
+
+                            # 5. Box Plot Distribution
+                            with st.expander("📊 各指标箱线图分布", expanded=True):
+                                with st.spinner("正在生成箱线图..."):
+                                    try:
+                                        # Query Data (Re-using query logic for isolation)
+                                        box_query = """
+                                            SELECT workshop, starch, moisture, total_acidity 
+                                            FROM pit_inspection 
+                                            WHERE type = '入池'
+                                            AND inspect_date >= :start AND inspect_date <= :end
+                                        """
+                                        params_box = {'start': start_date, 'end': end_date}
+                                        
+                                        if selected_workshops:
+                                            box_query += " AND workshop IN :workshops"
+                                            params_box['workshops'] = tuple(selected_workshops)
+                                            
+                                        raw_box_df = pd.read_sql(text(box_query), pe_engine, params=params_box)
+                                        
+                                        if not raw_box_df.empty:
+                                            # Clean Data
+                                            raw_box_df['starch'] = pd.to_numeric(raw_box_df['starch'], errors='coerce')
+                                            raw_box_df['moisture'] = pd.to_numeric(raw_box_df['moisture'], errors='coerce')
+                                            raw_box_df['total_acidity'] = pd.to_numeric(raw_box_df['total_acidity'], errors='coerce')
+                                            
+                                            # Common Box Plot Layout
+                                            box_layout = dict(height=350, margin=dict(l=20, r=20, t=40, b=20))
+                                            
+                                            b_cols = st.columns(3)
+                                            
+                                            with b_cols[0]:
+                                                # 1. Starch
+                                                fig_b1 = px.box(raw_box_df, x='workshop', y='starch', color='workshop', title="淀粉分布箱线图", points="outliers")
+                                                fig_b1.update_layout(**box_layout, yaxis_title="淀粉", xaxis_title=None)
+                                                st.plotly_chart(fig_b1, use_container_width=True)
+                                            
+                                            with b_cols[1]:
+                                                # 2. Moisture
+                                                fig_b2 = px.box(raw_box_df, x='workshop', y='moisture', color='workshop', title="水分分布箱线图", points="outliers")
+                                                fig_b2.update_layout(**box_layout, yaxis_title="含水率", xaxis_title=None)
+                                                st.plotly_chart(fig_b2, use_container_width=True)
+                                            
+                                            with b_cols[2]:
+                                                # 3. Acidity
+                                                fig_b3 = px.box(raw_box_df, x='workshop', y='total_acidity', color='workshop', title="酸度分布箱线图", points="outliers")
+                                                fig_b3.update_layout(**box_layout, yaxis_title="酸度", xaxis_title=None)
+                                                st.plotly_chart(fig_b3, use_container_width=True)
+                                            
+                                        else:
+                                            st.info("无数据用于箱线图分析。")
+                                            
+                                    except Exception as e:
+                                        st.error(f"加载箱线图失败: {e}")
+                        else:
+                            st.info("所选范围无入池数据。")
+                            
+                    except Exception as e:
+                        st.error(f"加载入池数据失败: {e}")
+                
+                st.divider()
+
+                # 3. Pit Exit Info
+                st.markdown("### 3️⃣ 窖池出池对比")
+                
+                with st.spinner("正在加载出池数据..."):
+                    try:
+                        # 1. Fetch Raw Data once for all analyses
+                        px_query = """
+                            SELECT inspect_date, workshop, alcohol, starch, total_acidity, sugar, moisture 
+                            FROM pit_inspection 
+                            WHERE type = '出池'
+                            AND inspect_date >= :start AND inspect_date <= :end
+                        """
+                        params_px = {'start': start_date, 'end': end_date}
+                        
+                        if selected_workshops:
+                            px_query += " AND workshop IN :workshops"
+                            params_px['workshops'] = tuple(selected_workshops)
+                        
+                        px_raw_df = pd.read_sql(text(px_query), pe_engine, params=params_px)
+                        
+                        if not px_raw_df.empty:
+                            # Clean numeric columns
+                            metrics_map = {
+                                'alcohol': '酒精度', 
+                                'starch': '淀粉', 
+                                'total_acidity': '酸度', 
+                                'sugar': '糖分', 
+                                'moisture': '水分'
+                            }
+                            metrics_list = list(metrics_map.keys())
+                            
+                            for m in metrics_list:
+                                px_raw_df[m] = pd.to_numeric(px_raw_df[m], errors='coerce')
+                                
+                            # --- 1. Radar Charts (Aggregated) ---
+                            with st.expander("📊 出池关键指标雷达图 (已归一化，最大值为1)", expanded=True):
+                                # Aggregate Averages
+                                px_avg = px_raw_df.groupby('workshop')[metrics_list].mean().reset_index()
+                                
+                                # Max values for normalization
+                                max_vals = {m: (px_avg[m].max() or 1) for m in metrics_list}
+                                
+                                r_cols = st.columns(len(selected_workshops))
+                                for idx, row in px_avg.iterrows():
+                                    ws_name = row['workshop']
+                                    # Find column index
+                                    c_idx = 0
+                                    if ws_name in selected_workshops:
+                                         c_idx = selected_workshops.index(ws_name)
+                                         
+                                    with r_cols[c_idx]:
+                                        # Display Values
+                                        val_str_list = [f"<b>{metrics_map[m]}:</b> {row[m]:.2f}" for m in metrics_list]
+                                        val_html = " | ".join(val_str_list)
+                                        
+                                        st.markdown(
+                                            f"""<div style="text-align: center; font-size: 0.8em; margin-bottom: 5px; color: #555;">
+                                                {val_html}
+                                            </div>""", 
+                                            unsafe_allow_html=True
+                                        )
+                                        
+                                        # Plot Radar
+                                        fig_r = go.Figure()
+                                        norm_vals = [row[m] / max_vals[m] if max_vals[m] > 0 else 0 for m in metrics_list]
+                                        cat_labels = [metrics_map[m] for m in metrics_list]
+                                        
+                                        # Close loop
+                                        r_vals = norm_vals + [norm_vals[0]]
+                                        theta_vals = cat_labels + [cat_labels[0]]
+                                        hover_vals = [row[m] for m in metrics_list] + [row[metrics_list[0]]]
+                                        
+                                        fig_r.add_trace(go.Scatterpolar(
+                                            r=r_vals, theta=theta_vals, fill='toself', name=ws_name,
+                                            customdata=hover_vals,
+                                            hovertemplate="%{theta}: <b>%{customdata:.2f}</b><extra></extra>"
+                                        ))
+                                        fig_r.update_layout(
+                                            polar=dict(radialaxis=dict(visible=True, range=[0, 1.05])),
+                                            title=dict(text=ws_name, x=0.5, font=dict(size=14)),
+                                            height=300, margin=dict(l=30, r=30, t=30, b=30),
+                                            showlegend=False
+                                        )
+                                        st.plotly_chart(fig_r, use_container_width=True, key=f"px_radar_{ws_name}")
+                            
+                            # --- 2. Pivot Table ---
+                            with st.expander("📋 数据明细对比表", expanded=True):
+                                # Pivot: Metrics x Workshops
+                                pivot_px = px_avg.set_index('workshop')[metrics_list].T
+                                pivot_px.index = [metrics_map[m] for m in metrics_list]
+                                st.dataframe(pivot_px.style.format("{:.2f}"), use_container_width=True)
+                                
+                            # --- 3. Trends ---
+                            with st.expander("📈 每日指标中位数趋势", expanded=True):
+                                # Daily Median
+                                px_daily = px_raw_df.groupby(['inspect_date', 'workshop'])[metrics_list].median().reset_index()
+                                
+                                # Multiselect
+                                px_trend_ws = st.multiselect("选择趋势对比车间", options=selected_workshops, default=selected_workshops, key="px_trend_sel")
+                                if px_trend_ws:
+                                    t_df = px_daily[px_daily['workshop'].isin(px_trend_ws)]
+                                    
+                                    # Vertical Stack
+                                    common_layout = dict(height=250, margin=dict(l=20, r=20, t=30, b=10))
+                                    
+                                    for m in metrics_list:
+                                        fig_t = px.line(t_df, x='inspect_date', y=m, color='workshop', markers=True, title=f"每日{metrics_map[m]}中位数")
+                                        fig_t.update_layout(**common_layout, yaxis_title=metrics_map[m], xaxis_title=None)
+                                        st.plotly_chart(fig_t, use_container_width=True)
+                                else:
+                                    st.info("请选择车间。")
+
+                            # --- 4. Interval Distribution (Heatmap) ---
+                            with st.expander("📊 各指标区间分布占比 (8区间)", expanded=True):
+                                import numpy as np
+                                
+                                def plot_px_dist(metric, title, container):
+                                    valid = px_raw_df.dropna(subset=[metric]).copy()
+                                    if valid.empty: return
+                                    min_v, max_v = valid[metric].min(), valid[metric].max()
+                                    if min_v == max_v: 
+                                        container.info(f"{title}: 数据单一")
+                                        return
+                                    
+                                    bins = np.linspace(min_v, max_v, 9)
+                                    labels = [f"{bins[i]:.2f}-{bins[i+1]:.2f}" for i in range(8)]
+                                    valid[f'{metric}_bin'] = pd.cut(valid[metric], bins=bins, labels=labels, include_lowest=True)
+                                    
+                                    d_data = valid.groupby(['workshop', f'{metric}_bin'], observed=False).size().reset_index(name='count')
+                                    ws_sum = d_data.groupby('workshop')['count'].transform('sum')
+                                    d_data['pct'] = (d_data['count'] / ws_sum * 100).fillna(0)
+                                    
+                                    p_table = d_data.pivot_table(index=f'{metric}_bin', columns='workshop', values='pct', fill_value=0)
+                                    styled = p_table.style.format("{:.1f}%").background_gradient(cmap="YlGnBu", axis=None)
+                                    container.markdown(f"**{title}**")
+                                    container.dataframe(styled, use_container_width=True)
+
+                                # Grid 3 + 2
+                                c1, c2, c3 = st.columns(3)
+                                plot_px_dist('alcohol', '酒精度分布', c1)
+                                plot_px_dist('starch', '淀粉分布', c2)
+                                plot_px_dist('total_acidity', '酸度分布', c3)
+                                
+                                c4, c5 = st.columns(2)
+                                plot_px_dist('sugar', '糖分分布', c4)
+                                plot_px_dist('moisture', '水分分布', c5)
+
+                            # --- 5. Box Plots ---
+                            with st.expander("📊 各指标箱线图分布", expanded=True):
+                                box_layout = dict(height=350, margin=dict(l=20, r=20, t=40, b=20))
+                                
+                                # Grid 3 + 2
+                                b1, b2, b3 = st.columns(3)
+                                with b1:
+                                    f1 = px.box(px_raw_df, x='workshop', y='alcohol', color='workshop', title="酒精度箱线图")
+                                    f1.update_layout(**box_layout, yaxis_title="酒精度", xaxis_title=None)
+                                    st.plotly_chart(f1, use_container_width=True)
+                                with b2:
+                                    f2 = px.box(px_raw_df, x='workshop', y='starch', color='workshop', title="淀粉箱线图")
+                                    f2.update_layout(**box_layout, yaxis_title="淀粉", xaxis_title=None)
+                                    st.plotly_chart(f2, use_container_width=True)
+                                with b3:
+                                    f3 = px.box(px_raw_df, x='workshop', y='total_acidity', color='workshop', title="酸度箱线图")
+                                    f3.update_layout(**box_layout, yaxis_title="酸度", xaxis_title=None)
+                                    st.plotly_chart(f3, use_container_width=True)
+                                
+                                b4, b5 = st.columns(2)
+                                with b4:
+                                    f4 = px.box(px_raw_df, x='workshop', y='sugar', color='workshop', title="糖分箱线图")
+                                    f4.update_layout(**box_layout, yaxis_title="糖分", xaxis_title=None)
+                                    st.plotly_chart(f4, use_container_width=True)
+                                with b5:
+                                    f5 = px.box(px_raw_df, x='workshop', y='moisture', color='workshop', title="水分箱线图")
+                                    f5.update_layout(**box_layout, yaxis_title="水分", xaxis_title=None)
+                                    st.plotly_chart(f5, use_container_width=True)
+
+                        else:
+                            st.info("所选范围无出池数据。")
+                            
+                    except Exception as e:
+                        st.error(f"加载出池数据失败: {e}")
+                
+                st.divider()
+
+                # 4. Quality/Tasting Info
+                st.markdown("### 4️⃣ 质量检验对比")
+                
+                with st.expander("📉 各车间分等级降级/变动矩阵 (Downgrade Matrix)", expanded=True):
+                    with st.spinner("正在生成矩阵分析..."):
+                        try:
+                            # 1. Query Data
+                            q_query = """
+                                SELECT workshop, rank, rating, inspect_date
+                                FROM quality_inspection
+                                WHERE inspect_date >= :start AND inspect_date <= :end
+                            """
+                            params_q = {'start': start_date, 'end': end_date}
+                            
+                            if selected_workshops:
+                                q_query += " AND workshop IN :workshops"
+                                params_q['workshops'] = tuple(selected_workshops)
+                                
+                            q_df = pd.read_sql(text(q_query), pe_engine, params=params_q)
+                            
+                            if not q_df.empty:
+                                # 2. Preprocess
+                                q_df['rank'] = q_df['rank'].fillna('Unknown')
+                                q_df['rating'] = q_df['rating'].fillna('Unknown')
+                                q_df['is_downgrade'] = q_df['rank'] != q_df['rating']
+                                
+                                # 3. Aggregation
+                                agg = q_df.groupby(['workshop', 'rank']).agg(
+                                    total_count=('rank', 'count'),
+                                    downgrade_count=('is_downgrade', 'sum')
+                                ).reset_index()
+                                
+                                agg['ratio'] = (agg['downgrade_count'] / agg['total_count'] * 100).round(1)
+
+                                # 4. Prepare Pivot Table for Display
+                                # Format content: "Ratio% (Count/Total)"
+                                agg['cell_text'] = agg.apply(
+                                    lambda x: f"{x['ratio']:.1f}% ({x['downgrade_count']}/{x['total_count']})", 
+                                    axis=1
+                                )
+                                
+                                # Pivot: Index=Rank, Columns=Workshop, Values=cell_text
+                                matrix_df = agg.pivot(index='rank', columns='workshop', values='cell_text').fillna("-")
+                                
+                                # Sort Ranks if possible (Alpha for now, or define custom order)
+                                matrix_df = matrix_df.sort_index()
+                                
+                                st.markdown("##### 📄 各车间分等级变动数据表")
+                                st.caption("说明: 表格内容为 **变动比例% (变动批次/总检测批次)**。点击单元格可查看下方趋势图。")
+                                
+                                # Display Table with Selection
+                                event = st.dataframe(
+                                    matrix_df,
+                                    use_container_width=True,
+                                    on_select="rerun",
+                                    selection_mode=["single-row", "single-column"],
+                                    key="qa_matrix_table_select"
+                                )
+                                
+                                # Debug: Show selection state to help user troubleshooting
+                                if event and event.selection:
+                                     # Only show if something is selected to avoid clutter
+                                     if len(event.selection.get('rows', [])) > 0 or len(event.selection.get('columns', [])) > 0:
+                                         st.caption(f"当前选中: 行 {event.selection.get('rows')} / 列 {event.selection.get('columns')}")
+                                
+                                # Handle Selection
+                                # st.dataframe selection returns: {'rows': [int], 'columns': [str]}
+                                if event and event.selection and event.selection.get('rows') and event.selection.get('columns'):
+                                    # Get Selected Workshop (Column) and Rank (Row)
+                                    sel_row_idx = event.selection['rows'][0]
+                                    sel_col_name = event.selection['columns'][0]
+                                    
+                                    sel_ws = sel_col_name
+                                    sel_rank = matrix_df.index[sel_row_idx]
+                                    
+                                    st.divider()
+                                    st.markdown(f"#### 🔎 {sel_ws} - {sel_rank} 每日降级/变动趋势分析")
+                                    
+                                    # Filter Data
+                                    drill_df = q_df[(q_df['workshop'] == sel_ws) & (q_df['rank'] == sel_rank)].copy()
+                                    
+                                    if not drill_df.empty:
+                                        # Convert to datetime for resampling
+                                        drill_df['inspect_date'] = pd.to_datetime(drill_df['inspect_date'])
+                                        
+                                        # Aggregate by 7-Day Cycle
+                                        daily_agg = drill_df.set_index('inspect_date').resample('7D').agg(
+                                            total=('rank', 'count'),
+                                            downgrade_count=('is_downgrade', 'sum')
+                                        ).reset_index()
+                                        
+                                        daily_agg['ratio'] = (daily_agg['downgrade_count'] / daily_agg['total'] * 100).round(1)
+                                        daily_agg = daily_agg.sort_values('inspect_date')
+                                        
+                                        # Create Combo Chart
+                                        from plotly.subplots import make_subplots
+                                        fig_drill = make_subplots(specs=[[{"secondary_y": True}]])
+                                        
+                                        # Bar: Count
+                                        fig_drill.add_trace(
+                                            go.Bar(
+                                                x=daily_agg['inspect_date'], 
+                                                y=daily_agg['downgrade_count'],
+                                                name="降级/变动批次",
+                                                marker_color='#EF553B',
+                                                opacity=0.6,
+                                                text=daily_agg['downgrade_count'],
+                                                textposition='auto',
+                                                hovertemplate="开始日期: %{x|%Y-%m-%d}<br>降级批次: %{y}<extra></extra>"
+                                            ),
+                                            secondary_y=False
+                                        )
+                                        
+                                        # Line: Ratio
+                                        fig_drill.add_trace(
+                                            go.Scatter(
+                                                x=daily_agg['inspect_date'], 
+                                                y=daily_agg['ratio'],
+                                                name="变动比例(%)",
+                                                mode='lines+markers',
+                                                line=dict(color='#636EFA', width=3),
+                                                marker=dict(size=8),
+                                                text=daily_agg['ratio'].apply(lambda x: f"{x}%"),
+                                                textposition="top center",
+                                                hovertemplate="开始日期: %{x|%Y-%m-%d}<br>变动比例: %{y}%<extra></extra>"
+                                            ),
+                                            secondary_y=True
+                                        )
+                                        
+                                        fig_drill.update_layout(
+                                            title=f"📅 变动趋势 (7天周期): {sel_ws} - {sel_rank}",
+                                            xaxis_title="周期开始日期",
+                                            yaxis_title="降级批次 (次)",
+                                            yaxis2_title="变动比例 (%)",
+                                            hovermode="x unified",
+                                            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+                                        )
+                                        fig_drill.update_yaxes(title_text="降级批次", secondary_y=False)
+                                        fig_drill.update_yaxes(title_text="变动比例 (%)", range=[0, 105], secondary_y=True)
+                                        
+                                        st.plotly_chart(fig_drill, use_container_width=True)
+                                    else:
+                                        st.warning("该组合下无详细数据。")
+                                
+                            else:
+                                st.info("无相关质检数据。")
+                        except Exception as e:
+                            st.error(f"矩阵生成错误: {e}")
+
     elif analysis_type == "窖池入池分析":
         from src.data.query import get_pit_data, get_unique_pit_values
         import plotly.express as px
@@ -1781,8 +2880,8 @@ elif selection == "数据分析":
         # --- Filters ---
         st.sidebar.markdown("### 筛选条件")
         today = datetime.date.today()
-        start_date = st.sidebar.date_input("开始日期", today - datetime.timedelta(days=90), key="qa_start")
-        end_date = st.sidebar.date_input("结束日期", today, key="qa_end")
+        start_date = st.sidebar.date_input("开始日期", datetime.date(2025, 9, 1), key="qa_start")
+        end_date = st.sidebar.date_input("结束日期", datetime.date(2025, 12, 14), key="qa_end")
         
         try:
              workshops = ["全部"] + get_unique_quality_values(db_url, "workshop")
@@ -1965,13 +3064,161 @@ elif selection == "数据分析":
                             # Sort: Workshop -> Rank -> Frequency DESC
                             term_counts = term_counts.sort_values(by=['车间', '初始级别', '出现次数'], ascending=[True, True, False])
                             
-                            st.write(f"共提取到 **{len(term_counts)}** 个负面评语组合。")
+                            st.write(f"共提取到 **{len(term_counts)}** 个负面评语组合 (已聚合展示)。")
                             
-                            st.dataframe(
-                                term_counts.style.background_gradient(subset=['出现次数'], cmap='Blues'),
+                            # Aggregate for Display: "Term(Count) ..."
+                            summary_rows = []
+                            # Group by Workshop, Rank
+                            # term_counts is already sorted by Freq DESC
+                            for (ws, rank), group in term_counts.groupby(['车间', '初始级别']):
+                                # Take top 5 terms only
+                                top_group = group.sort_values(by='出现次数', ascending=False).head(5)
+                                # Join terms with punctuation
+                                terms_display = "、".join([f"{row['评语关键词']}({row['出现次数']}次)" for _, row in top_group.iterrows()])
+                                
+                                # Lookup Stats from stats_df (Calculated earlier)
+                                # stats_df columns: 车间, 初始级别, 检验批次, 降级/变动批次, 变动比例
+                                stats_row = stats_df[(stats_df['车间'] == ws) & (stats_df['初始级别'] == rank)]
+                                
+                                ratio_display = "-"
+                                if not stats_row.empty:
+                                    total = stats_row.iloc[0]['检验批次']
+                                    downgrade = stats_row.iloc[0]['降级/变动批次']
+                                    ratio = stats_row.iloc[0]['变动比例']
+                                    # Format: 15%(30/200)
+                                    ratio_display = f"{int(ratio * 100)}%({downgrade}/{total})"
+                                
+                                summary_rows.append({
+                                    '车间': ws, 
+                                    '初始级别': rank,
+                                    '降级比例': ratio_display,
+                                    '高频负面评语 (Top 5)': terms_display
+                                })
+                            
+                            summary_df = pd.DataFrame(summary_rows)
+                            
+                            summary_df = pd.DataFrame(summary_rows)
+                            
+                            summary_df = pd.DataFrame(summary_rows)
+                            
+                            # Define Detail Render Function (Not a Dialog, to support older Streamlit)
+                            def render_downgrade_details(ws, rank):
+                                st.markdown(f"### 🔍 {ws} - {rank} 降级趋势 (7天周期)")
+                                
+                                # Filter Data
+                                mask = (df['workshop'] == ws) & (df['rank'] == rank)
+                                detail_df = df[mask].copy()
+                                
+                                if not detail_df.empty:
+                                    detail_df['date'] = pd.to_datetime(detail_df['inspect_date'])
+                                    detail_df['is_downgrade_int'] = detail_df['is_downgrade'].astype(int)
+                                    
+                                    # Resample 7D
+                                    resampled = detail_df.set_index('date').resample('7D').agg({
+                                        'is_downgrade_int': ['sum', 'count']
+                                    })
+                                    resampled.columns = ['downgrade_count', 'total_count']
+                                    resampled = resampled.reset_index()
+                                    resampled['ratio'] = (resampled['downgrade_count'] / resampled['total_count'] * 100)
+                                    # Fill NaNs (0/0 cases) with 0
+                                    resampled['ratio'] = resampled['ratio'].fillna(0).round(0)
+                                    
+                                    # Plot
+                                    import plotly.graph_objects as go
+                                    from plotly.subplots import make_subplots
+                                    
+                                    fig = make_subplots(specs=[[{"secondary_y": True}]])
+                                    
+                                    # Bar: Count
+                                    fig.add_trace(
+                                        go.Bar(
+                                            x=resampled['date'], y=resampled['downgrade_count'],
+                                            name="降级次数", marker_color='#1f77b4',
+                                            text=resampled['downgrade_count'], textposition='auto'
+                                        ),
+                                        secondary_y=False
+                                    )
+                                    
+                                    # Line: Ratio
+                                    fig.add_trace(
+                                        go.Scatter(
+                                            x=resampled['date'], y=resampled['ratio'],
+                                            name="降级比例(%)", mode='lines+markers+text',
+                                            line=dict(color='#ff7f0e', width=3),
+                                            text=resampled['ratio'].apply(lambda x: f"{int(x)}%"),
+                                            textposition='top center'
+                                        ),
+                                        secondary_y=True
+                                    )
+                                    
+                                    fig.update_layout(
+                                        title=f"详细趋势分析 (每7天聚合)",
+                                        xaxis_title="日期",
+                                        yaxis_title="降级次数",
+                                        yaxis2_title="降级比例 (%)",
+                                        hovermode="x unified",
+                                        bargap=0.3
+                                    )
+                                    # Y-axis range for Ratio roughly 0-100 or auto
+                                    fig.update_yaxes(range=[0, 100], secondary_y=True)
+                                    
+                                    st.plotly_chart(fig, use_container_width=True)
+                                    
+                                    # --- Detailed Data Table ---
+                                    st.markdown("#### 📄 降级批次详细记录")
+                                    
+                                    # Filter for Downgrades only
+                                    raw_downgrades = detail_df[detail_df['is_downgrade']].copy()
+                                    
+                                    if not raw_downgrades.empty:
+                                        # Define columns to display (if they exist)
+                                        cols_map = {
+                                            'inspect_date': '检验日期',
+                                            'batch': '批次号',
+                                            'lid': '甑号',
+                                            'rank': '初始级别',
+                                            'comments': '评语'
+                                        }
+                                        # Select only existing columns
+                                        available_cols = [c for c in cols_map.keys() if c in raw_downgrades.columns]
+                                        
+                                        display_table = raw_downgrades[available_cols].rename(columns=cols_map)
+                                        
+                                        # Sort by Date DESC
+                                        if '检验日期' in display_table.columns:
+                                            display_table = display_table.sort_values(by='检验日期', ascending=False)
+                                            
+                                        st.dataframe(
+                                            display_table,
+                                            use_container_width=True,
+                                            hide_index=True
+                                        )
+                                    else:
+                                        st.info("该分类下暂无具体的降级记录详情。")
+                                else:
+                                    st.warning("该分类下无详细数据。")
+
+                            st.caption("👇 点击表格行，下方将显示详细趋势图")
+                            
+                            event = st.dataframe(
+                                summary_df,
                                 use_container_width=True,
-                                hide_index=True
+                                hide_index=True,
+                                on_select="rerun",
+                                selection_mode="single-row",
+                                column_config={
+                                    "车间": st.column_config.TextColumn("车间", width=150),
+                                    "初始级别": st.column_config.TextColumn("初始级别", width=100),
+                                    "降级比例": st.column_config.TextColumn("降级比例", width=100),
+                                    "高频负面评语 (Top 5)": st.column_config.TextColumn("高频负面评语 (Top 5)", width=700)
+                                }
                             )
+                            
+                            if len(event.selection.rows) > 0:
+                                idx = event.selection.rows[0]
+                                row = summary_df.iloc[idx]
+                                with st.expander("📉 选中项详情分析", expanded=True):
+                                    render_downgrade_details(row['车间'], row['初始级别'])
                             
                             st.divider()
                             st.subheader("🧠 AI 智能评语分析")
@@ -3203,6 +4450,1008 @@ elif selection == "数据分析":
         else:
             st.error("未能加载规格数据，请检查数据库连接。")
             
+    elif analysis_type == "馏酒数据分析":
+        st.write("## 🍶 馏酒数据分析")
+        from src.data.distillation_query import get_distillation_data, get_unique_distillation_values
+        import datetime
+        import plotly.express as px
+        import pandas as pd
+        
+        st.write("## 🍶 馏酒数据分析")
+        
+        # --- Definition Info ---
+        with st.expander("ℹ️ 糟醅类型定义 (系统常识)", expanded=False):
+            st.markdown("""
+            **馏酒数据糟醅类型判定规则:**
+            - **楂醅**: 1级酒时长 > 1 且 2级酒时长 > 1
+            - **面糟**: 1级酒时长 < 1 且 2级酒时长 < 1
+            - **水醅**: 其他情况
+            
+            **数据过滤规则 (剔除无效数据):**
+            - 装甑效率 < 80
+            - 1级酒时长 > 25
+            - 2级酒时长 > 25
+            - 3级酒时长 > 50
+            - 酒尾时长 > 125
+            - 装甑时长 > 100
+            """)
+
+
+        # --- Filters ---
+        st.sidebar.markdown("### 筛选条件")
+        try:
+            workshops = get_unique_distillation_values(db_url, "workshop")
+            teams = ["全部"] + get_unique_distillation_values(db_url, "team")
+        except Exception as e:
+            st.error(f"Error loading filters: {e}")
+            workshops, teams = [], ["全部"]
+            
+        # Default workshops: 11, 12, 13
+        default_ws_names = ["十一车间", "十二车间", "十三车间"]
+        default_selection = []
+        if workshops:
+             for ws in workshops:
+                 for target in default_ws_names:
+                     if target in ws:
+                         default_selection.append(ws)
+        
+        sel_ws = st.sidebar.multiselect("车间", workshops, default=default_selection, key="dd_ws")
+        sel_team = st.sidebar.selectbox("班组", teams, key="dd_team")
+        
+        today = datetime.date.today()
+        # Default start date: 20250901
+        default_start = datetime.date(2025, 9, 1)
+        start_date = st.sidebar.date_input("开始日期", default_start, key="dd_start")
+        end_date = st.sidebar.date_input("结束日期", today, key="dd_end")
+        
+        if st.sidebar.button("查询", key="dd_query") or st.session_state.get('dd_run_query', True):
+            st.session_state['dd_run_query'] = True
+            
+            with st.spinner("正在加载数据..."):
+                df = get_distillation_data(
+                    db_url,
+                    workshop=sel_ws,
+                    team=sel_team,
+                    start_date=start_date,
+                    end_date=end_date,
+                    limit=None
+                )
+                
+                # Apply Data Filtering "Common Sense"
+                # Track initial counts per workshop for Zhapei type before filtering
+                if not df.empty and 'zaopei_type' in df.columns:
+                    df_zhapei_before = df[df['zaopei_type'] == '楂钅']
+                    initial_zhapei_counts = df_zhapei_before.groupby('workshop').size().to_dict()
+                
+                # Filter out: efficiency < 90, L1 > 25, L2 > 25, L3 > 50, Tail > 125, Load > 100
+                if not df.empty:
+                    initial_count = len(df)
+                    df = df[
+                        (df['efficiency'] >= 80) &
+                        (df['level1_duration'] <= 25) &
+                        (df['level2_duration'] <= 25) &
+                        (df['level3_duration'] <= 50) &
+                        (df['tail_duration'] <= 125) &
+                        (df['load_duration'] <= 100)
+                    ]
+                    filtered_count = len(df)
+                    if initial_count > filtered_count:
+                        st.info(f"根据系统常识过滤掉 {initial_count - filtered_count} 条异常数据")
+            
+            if not df.empty and 'zaopei_type' in df.columns:
+                # Filter for "楂醅" (Zhapei)
+                df_zhapei = df[df['zaopei_type'] == '楂醅']
+                
+                if not df_zhapei.empty:
+                    st.success(f"找到 {len(df_zhapei)} 条楂醅记录")
+                    
+                    st.divider()
+                    st.markdown("### 📊 楂醅数据车间对比")
+                    
+                    # Columns to analyze
+                    metrics = {
+                        "efficiency": "装甑效率",
+                        "level1_duration": "1级酒时长",
+                        "level2_duration": "2级酒时长",
+                        "level3_duration": "3级酒时长",
+                        "tail_duration": "酒尾时长",
+                        "load_duration": "装甑时长",
+                        "load_layers": "装甑层数",
+                        "load_height": "装甑高度"
+                    }
+                    
+                    # Groupby Workshop - calculate mean and count
+                    agg_df = df_zhapei.groupby('workshop')[list(metrics.keys())].mean().reset_index()
+                    count_df = df_zhapei.groupby('workshop').size().reset_index(name='record_count')
+                    
+                    # Merge count with aggregated data
+                    agg_df = agg_df.merge(count_df, on='workshop')
+                    
+                    # Calculate filtered out counts per workshop
+                    if 'initial_zhapei_counts' in locals():
+                        agg_df['filtered_count'] = agg_df['workshop'].apply(
+                            lambda ws: initial_zhapei_counts.get(ws, 0) - count_df[count_df['workshop'] == ws]['record_count'].iloc[0] if ws in initial_zhapei_counts else 0
+                        )
+                    else:
+                        agg_df['filtered_count'] = 0
+                    
+                    # Round decimals
+                    agg_df = agg_df.round(2)
+                    
+                    # Rename columns for display
+                    display_agg = agg_df.rename(columns=metrics)
+                    display_agg = display_agg.rename(columns={'record_count': '参与计算的数量', 'filtered_count': '被踢除的条数'})
+                    
+                    # Hide count columns from display
+                    display_agg = display_agg.drop(columns=['参与计算的数量', '被踢除的条数'])
+                    
+                    st.dataframe(display_agg, use_container_width=True)
+                    
+                    # Visualization (Grid Layout - 3 per row)
+                    metrics_items = list(metrics.items())
+                    for i in range(0, len(metrics_items), 3):
+                        cols = st.columns(3)
+                        for j in range(3):
+                            if i + j < len(metrics_items):
+                                col_key, title = metrics_items[i+j]
+                                with cols[j]:
+                                    fig = px.bar(
+                                        agg_df, 
+                                        x='workshop', 
+                                        y=col_key, 
+                                        title=f"{title} (楂醅)",
+                                        text=col_key,
+                                        color='workshop'
+                                    )
+                                    fig.update_traces(textposition='outside')
+                                    st.plotly_chart(fig, use_container_width=True)
+                                    
+                    st.divider()
+                    with st.expander("📦 箱线图分析 (分布详情)", expanded=False):
+                        # Box Plot Visualization (Grid Layout - 3 per row)
+                        for i in range(0, len(metrics_items), 3):
+                            cols = st.columns(3)
+                            for j in range(3):
+                                if i + j < len(metrics_items):
+                                    col_key, title = metrics_items[i+j]
+                                    with cols[j]:
+                                        fig = px.box(
+                                            df_zhapei, 
+                                            x='workshop', 
+                                            y=col_key, 
+                                            title=f"{title} 分布 (楂醅)",
+                                            color='workshop'
+                                        )
+                                        st.plotly_chart(fig, use_container_width=True)
+                                        
+                    st.divider()
+                    st.markdown("### 📈 7天周期趋势分析 (车间对比)")
+                    
+                    # Ensure production_date is datetime
+                    if 'production_date' in df_zhapei.columns:
+                        df_trend = df_zhapei.copy()
+                        df_trend['production_date'] = pd.to_datetime(df_trend['production_date'])
+                        
+                        # Resample by 7 Days and Workshop
+                        # We need to set index to date for resampling
+                        # Group by workshop first, then resample
+                        
+                        trend_data = []
+                        for ws in df_trend['workshop'].unique():
+                            ws_df = df_trend[df_trend['workshop'] == ws].set_index('production_date')
+                            # Resample 7D and calc mean
+                            ws_resampled = ws_df[list(metrics.keys())].resample('7D').mean().reset_index()
+                            ws_resampled['workshop'] = ws
+                            trend_data.append(ws_resampled)
+                        
+                        if trend_data:
+                            final_trend_df = pd.concat(trend_data)
+                            
+                            # Sort by date
+                            final_trend_df = final_trend_df.sort_values('production_date')
+                            
+                            # Sort by date
+                            final_trend_df = final_trend_df.sort_values('production_date')
+                            
+                            # Display Trend Data Table
+                            with st.expander("📅 查看 7天周期趋势数据表", expanded=False):
+                                # Rename cols for display
+                                display_trend = final_trend_df.rename(columns=metrics).round(2)
+                                st.dataframe(display_trend, use_container_width=True)
+                            
+                            # Visualization (Grid Layout)
+                            for i in range(0, len(metrics_items), 3):
+                                cols = st.columns(3)
+                                for j in range(3):
+                                    if i + j < len(metrics_items):
+                                        col_key, title = metrics_items[i+j]
+                                        with cols[j]:
+                                            fig = px.line(
+                                                final_trend_df, 
+                                                x='production_date', 
+                                                y=col_key, 
+                                                color='workshop',
+                                                title=f"{title} 趋势 (7天周期)",
+                                                markers=True
+                                            )
+                                            st.plotly_chart(fig, use_container_width=True)
+                            
+                else:
+                    st.warning("所选范围内没有找到‘楂醅’类型的数据。")
+                    
+                # Filter for "水醅" (Shuipei)
+                df_shuipei = df[df['zaopei_type'] == '水醅'].copy()
+                
+                if not df_shuipei.empty:
+                    st.divider()
+                    st.divider()
+                    with st.expander("📊 水醅数据车间对比", expanded=False):
+                        st.success(f"找到 {len(df_shuipei)} 条水醅记录")
+                        
+                        # Columns to analyze (Same as Zhapei)
+                        metrics = {
+                            "efficiency": "装甑效率",
+                            "level1_duration": "1级酒时长",
+                            "level2_duration": "2级酒时长",
+                            "level3_duration": "3级酒时长",
+                            "tail_duration": "酒尾时长",
+                            "load_duration": "装甑时长",
+                            "load_layers": "装甑层数",
+                            "load_height": "装甑高度"
+                        }
+                        metrics_items = list(metrics.items())
+
+                        # Logic: Mask L1 < 1 and L2 < 1 for averages
+                        # We work on a copy for aggregation to avoid affecting original df used for box/trend if needed
+                        
+                        df_shuipei_agg = df_shuipei.copy()
+                        df_shuipei_agg.loc[df_shuipei_agg['level1_duration'] < 1, 'level1_duration'] = None
+                        df_shuipei_agg.loc[df_shuipei_agg['level2_duration'] < 1, 'level2_duration'] = None
+                        
+                        # Groupby Workshop
+                        agg_df_shuipei = df_shuipei_agg.groupby('workshop')[list(metrics.keys())].mean().reset_index()
+                        agg_df_shuipei = agg_df_shuipei.round(2)
+                        
+                        display_agg_shuipei = agg_df_shuipei.rename(columns=metrics)
+                        st.dataframe(display_agg_shuipei, use_container_width=True)
+                        
+                        # Visualization (Bar Charts)
+                        for i in range(0, len(metrics_items), 3):
+                            cols = st.columns(3)
+                            for j in range(3):
+                                if i + j < len(metrics_items):
+                                    col_key, title = metrics_items[i+j]
+                                    with cols[j]:
+                                        fig = px.bar(
+                                            agg_df_shuipei, 
+                                            x='workshop', 
+                                            y=col_key, 
+                                            title=f"{title} (水醅 - 均值)",
+                                            text=col_key,
+                                            color='workshop'
+                                        )
+                                        fig.update_traces(textposition='outside')
+                                        st.plotly_chart(fig, use_container_width=True)
+                                    
+                    st.divider()
+                    with st.expander("📦 水醅箱线图分析 (分布详情)", expanded=False):
+                        for i in range(0, len(metrics_items), 3):
+                            cols = st.columns(3)
+                            for j in range(3):
+                                if i + j < len(metrics_items):
+                                    col_key, title = metrics_items[i+j]
+                                    with cols[j]:
+                                        fig = px.box(
+                                            df_shuipei, 
+                                            x='workshop', 
+                                            y=col_key, 
+                                            title=f"{title} 分布 (水醅)",
+                                            color='workshop'
+                                        )
+                                        st.plotly_chart(fig, use_container_width=True)
+                                        
+                    st.divider()
+                    st.divider()
+                    with st.expander("📈 水醅 7天周期趋势分析 (车间对比)", expanded=False):
+                        if 'production_date' in df_shuipei_agg.columns:
+                            df_trend_s = df_shuipei_agg.copy()
+                            # Use the masked dataframe for trend averages too
+                            
+                            df_trend_s['production_date'] = pd.to_datetime(df_trend_s['production_date'])
+                            
+                            trend_data_s = []
+                            for ws in df_trend_s['workshop'].unique():
+                                ws_df = df_trend_s[df_trend_s['workshop'] == ws].set_index('production_date')
+                                ws_resampled = ws_df[list(metrics.keys())].resample('7D').mean().reset_index()
+                                ws_resampled['workshop'] = ws
+                                trend_data_s.append(ws_resampled)
+                            
+                            if trend_data_s:
+                                final_trend_s = pd.concat(trend_data_s)
+                                final_trend_s = final_trend_s.sort_values('production_date')
+                                
+                                # Add Data Table for consistency
+                                with st.expander("📅 查看 7天周期趋势数据表 (水醅)", expanded=False):
+                                    display_trend_s = final_trend_s.rename(columns=metrics).round(2)
+                                    st.dataframe(display_trend_s, use_container_width=True)
+                                
+                                for i in range(0, len(metrics_items), 3):
+                                    cols = st.columns(3)
+                                    for j in range(3):
+                                        if i + j < len(metrics_items):
+                                            col_key, title = metrics_items[i+j]
+                                            with cols[j]:
+                                                fig = px.line(
+                                                    final_trend_s, 
+                                                    x='production_date', 
+                                                    y=col_key, 
+                                                    color='workshop',
+                                                    title=f"{title} 趋势 (7天周期 - 水醅)",
+                                                    markers=True
+                                                )
+                                                st.plotly_chart(fig, use_container_width=True)
+                else:
+                    st.warning("所选范围内没有找到‘水醅’类型的数据。")
+            elif df.empty:
+                st.info("无符合条件的数据。")
+
+            elif df.empty:
+                st.info("无符合条件的数据。")
+
+    elif analysis_type == "甑锅生产数据分析":
+        from src.data.pot_production_query import get_pot_production_data, get_unique_pot_production_values
+        import datetime
+        import pandas as pd
+        import numpy as np
+        import plotly.express as px
+
+        st.write("## 🍯 甑锅生产数据分析 - 楂醅 (大楂)")
+        st.markdown("---")
+
+        # Filters
+        st.sidebar.markdown("### 筛选条件")
+        try:
+            workshops = get_unique_pot_production_values(db_url, "workshop_name")
+        except Exception as e:
+            st.error(f"Error loading filters: {e}")
+            workshops = []
+        
+        # Default workshops - empty by default
+        sel_ws = st.sidebar.multiselect("车间", workshops, default=[], key="ppa_ws")
+        
+        today = datetime.date.today()
+        default_start = datetime.date(2025, 9, 1)
+        default_end = datetime.date(2025, 12, 14)
+        start_date = st.sidebar.date_input("开始日期", default_start, key="ppa_start")
+        end_date = st.sidebar.date_input("结束日期", default_end, key="ppa_end")
+
+        # Shift selector
+        st.sidebar.markdown("### 排次选择")
+        from sqlalchemy import create_engine, text
+        
+        # Get available shifts from workshop_schedule table
+        engine = create_engine(db_url)
+        with engine.connect() as conn:
+            result = conn.execute(text("""
+                SELECT DISTINCT shift_number 
+                FROM workshop_schedule 
+                WHERE shift_number IS NOT NULL 
+                ORDER BY shift_number
+            """))
+            available_shifts = [row[0] for row in result]
+        
+        shift_options = ["不选择(按总体时间范围)"] + [f"第{shift}排次" for shift in available_shifts]
+        selected_shift_option = st.sidebar.selectbox("选择排次", shift_options, key="ppa_shift")
+        
+        # Parse selected shift number
+        selected_shift = None
+        if selected_shift_option != "不选择(按总体时间范围)":
+            # Extract shift number from string like "第1排次"
+            import re
+            match = re.search(r'\d+', selected_shift_option)
+            if match:
+                selected_shift = int(match.group())
+
+        # Use session state to persist analysis state
+        if 'ppa_analysis_started' not in st.session_state:
+            st.session_state.ppa_analysis_started = False
+            
+        if st.sidebar.button("查询/重置", key="ppa_reset"):
+             st.session_state.ppa_analysis_started = False
+             st.rerun()
+
+        # Initialize df as empty
+        df = pd.DataFrame()
+
+        # --- 1. Fetch & Prepare Data (Conditional) ---
+        # Only fetch if analysis has started
+        if st.session_state.ppa_analysis_started:
+            with st.spinner("正在加载数据..."):
+                # If shift is selected, fetch shift date ranges for each workshop
+                shift_date_ranges = {}
+                if selected_shift is not None:
+                    with engine.connect() as conn:
+                        result = conn.execute(text("""
+                            SELECT workshop_name, start_date, end_date 
+                            FROM workshop_schedule 
+                            WHERE shift_number = :shift_num
+                        """), {"shift_num": selected_shift})
+                        for row in result:
+                            workshop_name, shift_start, shift_end = row
+                            shift_date_ranges[workshop_name] = (shift_start, shift_end)
+                    
+                    st.info(f"已选择第{selected_shift}排次，将按各车间的排次日期范围筛选数据")
+                
+                # Fetch data based on shift or overall date range
+                if selected_shift is not None and shift_date_ranges:
+                    # Fetch data for each workshop separately and combine
+                    all_dfs = []
+                    for workshop_name, (shift_start, shift_end) in shift_date_ranges.items():
+                        if sel_ws and workshop_name not in sel_ws:
+                            continue  # Skip if workshop filter is applied and this workshop is not selected
+                        
+                        workshop_df = get_pot_production_data(
+                            db_url,
+                            workshop=[workshop_name],
+                            start_date=shift_start,
+                            end_date=shift_end,
+                            limit=None
+                        )
+                        all_dfs.append(workshop_df)
+                    
+                    raw_df = pd.concat(all_dfs, ignore_index=True) if all_dfs else pd.DataFrame()
+                else:
+                    # Use overall date range
+                    raw_df = get_pot_production_data(
+                        db_url,
+                        workshop=sel_ws,
+                        start_date=start_date,
+                        end_date=end_date,
+                        limit=None
+                    )
+                
+                # Filter for "大楂"
+                if not raw_df.empty:
+                     # Ensure zaopei_category exists
+                    if 'zaopei_category' in raw_df.columns:
+                        df = raw_df[raw_df['zaopei_category'] == '大楂'].copy()
+                    else:
+                        df = pd.DataFrame()
+                else:
+                    df = pd.DataFrame()
+
+        if not df.empty:
+            # Calculate Durations (in Minutes)
+            # Calculate Durations (in Minutes)
+            # Removed '配料时长' and '圆汽时长' as requested
+            duration_pairs = [
+                ('load_start_time', 'load_end_time', '装甑时长'),
+                ('head_start_time', 'head_end_time', '酒头时长'),
+                ('level1_start_time', 'level1_end_time', '一级酒时长'),
+                ('level2_start_time', 'level2_end_time', '二级酒时长'),
+                ('level3_start_time', 'level3_end_time', '三级酒时长'),
+                ('tail_start_time', 'tail_end_time', '酒尾时长'),
+                ('steam_start_time', 'steam_end_time', '蒸煮时长'),
+                ('water_start_time', 'water_end_time', '打量水时长'),
+            ]
+            
+            for start_col, end_col, dur_name in duration_pairs:
+                if start_col in df.columns and end_col in df.columns:
+                    df[start_col] = pd.to_datetime(df[start_col], errors='coerce')
+                    df[end_col] = pd.to_datetime(df[end_col], errors='coerce')
+                    df[dur_name] = (df[end_col] - df[start_col]).dt.total_seconds() / 60
+
+            # Calculate Ratios
+            cols_for_ratio = ['jiupei_qty', 'grain_qty', 'husk_qty']
+            for c in cols_for_ratio:
+                df[c] = pd.to_numeric(df[c], errors='coerce').fillna(0)
+            
+            df['total_material'] = df['jiupei_qty'] + df['grain_qty'] + df['husk_qty']
+            df['酒醅占比'] = df.apply(lambda r: (r['jiupei_qty'] / r['total_material'] * 100) if r['total_material'] > 0 else 0, axis=1)
+            df['粉粮占比'] = df.apply(lambda r: (r['grain_qty'] / r['total_material'] * 100) if r['total_material'] > 0 else 0, axis=1)
+            df['稻壳占比'] = df.apply(lambda r: (r['husk_qty'] / r['total_material'] * 100) if r['total_material'] > 0 else 0, axis=1)
+
+            # --- Pre-analysis Abnormal Data Check (Displayed ABOVE Button) ---
+            with st.expander("🔍 异常数据概览 (分析前)", expanded=False):
+                # Check Level 1 Duration > 45
+                if '一级酒时长' in df.columns:
+                    abnormal_l1 = df[df['一级酒时长'] > 45]
+                    if not abnormal_l1.empty:
+                        st.warning(f"发现 **{len(abnormal_l1)}** 条 '一级酒时长 > 45' 的记录：")
+                        cols_show = ['workshop_name', 'production_date', 'pot_no', 'level1_start_time', 'level1_end_time', '一级酒时长']
+                        cols_show = [c for c in cols_show if c in df.columns]
+                        
+                        disp_l1 = abnormal_l1[cols_show].copy()
+                        disp_l1 = disp_l1.rename(columns={
+                            'workshop_name': '车间', 'production_date': '日期', 'pot_no': '甑号',
+                            'level1_start_time': '一级酒开始时间', 'level1_end_time': '一级酒结束时间'
+                        })
+                        st.dataframe(disp_l1, use_container_width=True)
+                    else:
+                        st.success("✓ 无 '一级酒时长 > 45' 异常记录")
+
+                # Check Steam Duration > 80
+                if '蒸煮时长' in df.columns:
+                    abnormal_steam = df[df['蒸煮时长'] > 80]
+                    if not abnormal_steam.empty:
+                        st.warning(f"发现 **{len(abnormal_steam)}** 条 '蒸煮时长 > 80' 的记录：")
+                        cols_show_s = ['workshop_name', 'production_date', 'pot_no', 'steam_start_time', 'steam_end_time', '蒸煮时长']
+                        cols_show_s = [c for c in cols_show_s if c in df.columns]
+                        
+                        disp_s = abnormal_steam[cols_show_s].copy()
+                        disp_s = disp_s.rename(columns={
+                            'workshop_name': '车间', 'production_date': '日期', 'pot_no': '甑号',
+                            'steam_start_time': '蒸煮开始时间', 'steam_end_time': '蒸煮结束时间'
+                        })
+                        st.dataframe(disp_s, use_container_width=True)
+                    else:
+                        st.success("✓ 无 '蒸煮时长 > 80' 异常记录")
+
+        # Button to trigger analysis
+        if st.button("开始分析", key="ppa_btn"):
+            st.session_state.ppa_analysis_started = True
+            st.rerun() # Rerun to trigger data load
+
+        
+        if st.session_state.ppa_analysis_started and not df.empty:
+            st.success(f"找到 {len(df)} 条楂醅(大楂)记录 (分析中...)")
+            
+            # --- Data Filtering (System Common Sense) ---
+            with st.expander("数据过滤规则 (系统常识)", expanded=False):
+                st.markdown("""
+                **以下数据将被视为异常数据并排除：**
+                - 装甑效率 < 80
+                    - 酒醅 < 700, 粉粮 < 200, 稻壳 < 40
+                    - 装甑高度: < 700 或 > 1100
+                    - 装甑层数: < 20 或 > 50
+                    - 装甑时长: < 20 或 > 70
+
+                    - 酒头时长 > 20
+                    - 一级酒时长 > 45
+                    - 二级酒时长 > 40
+                    - 三级酒时长 <= 0
+                    - 酒尾时长: <= 0 或 > 80
+                    - 蒸煮时长 > 80
+                    - 打量水时长 > 25
+                    - 焖料时长 > 12
+                    """)
+
+                # Apply Filters by Nullifying Invalid Values
+                # Instead of dropping rows, we set invalid field values to NaN
+                # This allows different metrics to have different valid sample sizes
+                
+                initial_count = len(df)
+                nullification_stats = {}
+                
+                # 1. Efficiency
+                if 'efficiency' in df.columns:
+                    invalid_mask = df['efficiency'] < 80
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, 'efficiency'] = np.nan
+                        nullification_stats['装甑效率 < 80'] = count
+                
+                # 2. Qtys
+                if 'jiupei_qty' in df.columns:
+                    invalid_mask = df['jiupei_qty'] < 700
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, 'jiupei_qty'] = np.nan
+                        nullification_stats['酒醉 < 700'] = count
+                        
+                if 'grain_qty' in df.columns:
+                    invalid_mask = df['grain_qty'] < 200
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, 'grain_qty'] = np.nan
+                        nullification_stats['粉粮 < 200'] = count
+                        
+                if 'husk_qty' in df.columns:
+                    invalid_mask = df['husk_qty'] < 40
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, 'husk_qty'] = np.nan
+                        nullification_stats['稻壳 < 40'] = count
+
+                # 3. Specs
+                if 'pot_height' in df.columns:
+                    invalid_mask = (df['pot_height'] < 700) | (df['pot_height'] > 1100)
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, 'pot_height'] = np.nan
+                        nullification_stats['装甑高度 < 700 或 > 1100'] = count
+                        
+                if 'pot_layers' in df.columns:
+                    invalid_mask = (df['pot_layers'] < 20) | (df['pot_layers'] > 50)
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, 'pot_layers'] = np.nan
+                        nullification_stats['装甑层数 < 20 或 > 50'] = count
+                
+                # 4. Durations
+                # Removed '配料时长' filter
+                
+                if '装甑时长' in df.columns:
+                    invalid_mask = (df['装甑时长'] < 20) | (df['装甑时长'] > 70)
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, '装甑时长'] = np.nan
+                        nullification_stats['装甑时长 < 20 或 > 70'] = count
+                    
+                if '酒头时长' in df.columns:
+                    invalid_mask = df['酒头时长'] > 20
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, '酒头时长'] = np.nan
+                        nullification_stats['酒头时长 > 20'] = count
+                    
+                if '一级酒时长' in df.columns:
+                    invalid_mask = df['一级酒时长'] > 45
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, '一级酒时长'] = np.nan
+                        nullification_stats['一级酒时长 > 45'] = count
+                    
+                if '二级酒时长' in df.columns:
+                    invalid_mask = df['二级酒时长'] > 40
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, '二级酒时长'] = np.nan
+                        nullification_stats['二级酒时长 > 40'] = count
+                    
+                if '三级酒时长' in df.columns:
+                    invalid_mask = df['三级酒时长'] <= 0
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, '三级酒时长'] = np.nan
+                        nullification_stats['三级酒时长 <= 0'] = count
+                    
+                if '酒尾时长' in df.columns:
+                    invalid_mask = (df['酒尾时长'] <= 0) | (df['酒尾时长'] > 80)
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, '酒尾时长'] = np.nan
+                        nullification_stats['酒尾时长 <= 0 或 > 80'] = count
+                    
+                if '蒸煮时长' in df.columns:
+                    invalid_mask = df['蒸煮时长'] > 80
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, '蒸煮时长'] = np.nan
+                        nullification_stats['蒸煮时长 > 80'] = count
+                    
+                if '打量水时长' in df.columns:
+                    invalid_mask = df['打量水时长'] > 25
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, '打量水时长'] = np.nan
+                        nullification_stats['打量水时长 > 25'] = count
+
+                if '焖料时长' in df.columns:
+                    invalid_mask = df['焖料时长'] > 12
+                    count = invalid_mask.sum()
+                    if count > 0:
+                        df.loc[invalid_mask, '焖料时长'] = np.nan
+                        nullification_stats['焖料时长 > 12'] = count
+                
+                # Display nullification statistics
+                if nullification_stats:
+                    total_nullified = sum(nullification_stats.values())
+                    with st.expander(f"⚠️ 已将 {total_nullified} 个异常字段值设为NaN (不参与计算) - 点击查看详情", expanded=True):
+                        st.write(f"**总记录数**: {initial_count} (保持不变)")
+                        st.write("**各规则无效化数量:**")
+                        for rule, count in nullification_stats.items():
+                            st.write(f"- {rule}: **{count}** 个字段值")
+                        st.info("💡 说明：这些字段值已被设为 NaN，在后续的平均值计算中会被自动忽略。记录本身保留，其他有效字段仍参与计算。")
+                else:
+                    st.success(f"数据质量良好，所有字段值均符合规则 (共 {initial_count} 条记录)。")
+
+            metrics_to_agg = {
+                'efficiency': '装甑效率',
+                'jiupei_qty': '酒醅',
+                'grain_qty': '粉粮',
+                'husk_qty': '稻壳',
+                '酒醅占比': '酒醅占比(%)',
+                '粉粮占比': '粉粮占比(%)',
+                '稻壳占比': '稻壳占比(%)',
+                'pot_height': '装甑高度',
+                'pot_layers': '装甑层数'
+            }
+            
+            # Add durations to aggregation list
+            for _, _, dur_name in duration_pairs:
+                    metrics_to_agg[dur_name] = dur_name
+            
+            # Group by Workshop
+            # Calculate mean
+            # Ensure all cols exist
+            valid_agg_cols = [c for c in metrics_to_agg.keys() if c in df.columns]
+            agg_df = df.groupby('workshop_name')[valid_agg_cols].mean().reset_index()
+            
+            # Calculate count
+            count_df = df.groupby('workshop_name').size().reset_index(name='记录数')
+            
+            # Merge
+            display_df = agg_df.merge(count_df, on='workshop_name')
+            
+            # Round
+            display_df = display_df.round(2)
+            
+            # Rename columns
+            display_df = display_df.rename(columns={'workshop_name': '车间'})
+            display_df = display_df.rename(columns=metrics_to_agg)
+            
+            # Reorder: Workshop, Count, Efficiency, Materials, Ratios, Loading, Durations
+            ordered_cols = ['车间', '记录数', '装甑效率', '酒醅', '粉粮', '稻壳', '酒醅占比(%)', '粉粮占比(%)', '稻壳占比(%)', '装甑高度', '装甑层数']
+            # Append durations in order
+            duration_names = [p[2] for p in duration_pairs]
+            ordered_cols.extend(duration_names)
+            
+            # Select valid columns
+            final_cols = [c for c in ordered_cols if c in display_df.columns]
+            display_df = display_df[final_cols]
+            
+            st.write("### 车间对比列表")
+            st.dataframe(display_df, use_container_width=True)
+
+            # --- Weekly Trend Analysis for Selected Workshop ---
+            st.markdown("---")
+            st.write("### 📊 车间参数趋势分析 (7天周期)")
+            
+            # Get unique workshops from the filtered data
+            available_workshops = df['workshop_name'].unique().tolist()
+            
+            if available_workshops:
+                selected_workshop = st.selectbox(
+                    "选择车间查看趋势",
+                    available_workshops,
+                    key="trend_ws_select"
+                )
+                
+                if selected_workshop:
+                    # Filter data for selected workshop
+                    ws_df = df[df['workshop_name'] == selected_workshop].copy()
+                    
+                    # Add production_date as datetime if not already
+                    if 'production_date' in ws_df.columns:
+                        ws_df['production_date'] = pd.to_datetime(ws_df['production_date'], errors='coerce')
+                        
+                        # Create 7-day period grouping
+                        ws_df = ws_df.sort_values('production_date')
+                        min_date = ws_df['production_date'].min()
+                        ws_df['week_period'] = ((ws_df['production_date'] - min_date).dt.days // 7)
+                        
+                        # Calculate week start date for each record
+                        ws_df['week_start_date'] = min_date + pd.to_timedelta(ws_df['week_period'] * 7, unit='D')
+                        
+                        # Metrics to plot (same as aggregation)
+                        trend_metrics = list(metrics_to_agg.keys())
+                        
+                        # Create trend charts in grid
+                        st.write(f"#### {selected_workshop} - 各参数周度趋势")
+                        
+                        cols_per_row = 3
+                        for i in range(0, len(trend_metrics), cols_per_row):
+                            cols = st.columns(cols_per_row)
+                            for j in range(cols_per_row):
+                                if i + j < len(trend_metrics):
+                                    metric_key = trend_metrics[i+j]
+                                    metric_name = metrics_to_agg[metric_key]
+                                    
+                                    if metric_key in ws_df.columns:
+                                        with cols[j]:
+                                            # Group by week_start_date and calculate mean
+                                            weekly_data = ws_df.groupby('week_start_date')[metric_key].mean().reset_index()
+                                            # Sort by date to ensure correct order
+                                            weekly_data = weekly_data.sort_values('week_start_date')
+                                            # Format date for display
+                                            weekly_data['date_label'] = weekly_data['week_start_date'].dt.strftime('%Y-%m-%d')
+                                            
+                                            # Create line chart
+                                            fig = px.line(
+                                                weekly_data,
+                                                x='date_label',
+                                                y=metric_key,
+                                                title=f"{metric_name}",
+                                                markers=True
+                                            )
+                                            fig.update_layout(
+                                                xaxis_title="周期开始日期",
+                                                yaxis_title=metric_name,
+                                                showlegend=False
+                                            )
+                                            
+                                            # Custom Y-Axis Ranges
+                                            if metric_key == 'grain_qty':
+                                                fig.update_yaxes(range=[220, 320])
+                                            elif metric_key == 'efficiency':
+                                                fig.update_yaxes(range=[88, 100])
+                                                
+                                            st.plotly_chart(fig, use_container_width=True)
+                    else:
+                        st.warning("数据中缺少'生产日期'字段，无法进行趋势分析。")
+            else:
+                st.info("没有可用的车间数据。")
+
+            # --- Box Plots ---
+            st.markdown("### 数据分布分析 (箱线图)")
+            with st.expander("数据分布详情", expanded=True):
+                # Charts to display
+                # Using metrics_to_agg which maps English col in df -> Chinese Display Name
+                # We need to use English cols for plotting x='workshop_name', y=col
+                
+                chart_metrics = list(metrics_to_agg.keys())
+                
+                # Grid layout
+                cols_per_row = 3
+                for i in range(0, len(chart_metrics), cols_per_row):
+                    cols = st.columns(cols_per_row)
+                    for j in range(cols_per_row):
+                        if i + j < len(chart_metrics):
+                            metric_key = chart_metrics[i+j]
+                            metric_name = metrics_to_agg[metric_key]
+                            
+                            # Use columns from original df
+                            if metric_key in df.columns:
+                                with cols[j]:
+                                    fig = px.box(
+                                        df, 
+                                        x='workshop_name', 
+                                        y=metric_key, 
+                                        color='workshop_name',
+                                        title=f"{metric_name} 分布",
+                                        points="outliers"
+                                    )
+                                    st.plotly_chart(fig, use_container_width=True)
+            # Removed the orphaned else block here
+    elif analysis_type == "甑锅生产数据查询":
+        from src.data.pot_production_query import get_pot_production_data, get_unique_pot_production_values
+        import datetime
+        import pandas as pd
+        
+        st.write("## 🍯 甑锅生产数据查询")
+        st.markdown("---")
+        
+        # Filters
+        st.sidebar.markdown("### 筛选条件")
+        try:
+            workshops = get_unique_pot_production_values(db_url, "workshop_name")
+            teams = ["全部"] + get_unique_pot_production_values(db_url, "team_name")
+        except Exception as e:
+            st.error(f"Error loading filters: {e}")
+            workshops, teams = [], ["全部"]
+        
+        # Default workshops (if any match "车间")
+        default_ws_names = ["十一车间", "十二车间", "十三车间"]
+        default_selection = []
+        if workshops:
+             for ws in workshops:
+                 for target in default_ws_names:
+                     if target in ws:
+                         default_selection.append(ws)
+        if not default_selection and workshops:
+            # Fallback if no fuzzy match
+            pass
+
+        sel_ws = st.sidebar.multiselect("车间", workshops, default=default_selection, key="pp_ws")
+        sel_team = st.sidebar.selectbox("班组", teams, key="pp_team")
+        
+        today = datetime.date.today()
+        default_start = datetime.date(2025, 1, 1) # Specific to 2025 data as implied by filename
+        start_date = st.sidebar.date_input("开始日期", default_start, key="pp_start")
+        end_date = st.sidebar.date_input("结束日期", today, key="pp_end")
+        
+        if st.sidebar.button("查询", key="pp_query"):
+            with st.spinner("正在查询数据..."):
+                df = get_pot_production_data(
+                    db_url,
+                    workshop=sel_ws,
+                    team=sel_team,
+                    start_date=start_date,
+                    end_date=end_date,
+                    limit=None
+                )
+            
+            if not df.empty:
+                st.success(f"查询到 {len(df)} 条记录")
+                
+                # Calculate Durations (in Minutes)
+                # List of (start_col, end_col, duration_col_name)
+                duration_pairs = [
+                    ('ingredient_start_time', 'ingredient_end_time', '配料时长'),
+                    ('load_start_time', 'load_end_time', '装甑时长'),
+                    ('head_start_time', 'head_end_time', '酒头时长'),
+                    ('level1_start_time', 'level1_end_time', '一级酒时长'),
+                    ('level2_start_time', 'level2_end_time', '二级酒时长'),
+                    ('level3_start_time', 'level3_end_time', '三级酒时长'),
+                    ('tail_start_time', 'tail_end_time', '酒尾时长'),
+                    ('steam_start_time', 'steam_end_time', '蒸煮时长'),
+                    ('water_start_time', 'water_end_time', '打量水时长'),
+                    ('stew_start_time', 'stew_end_time', '焖料时长'),
+                    ('steam_round_start_time', 'steam_round_end_time', '圆汽时长')
+                ]
+                
+                for start_col, end_col, dur_name in duration_pairs:
+                    if start_col in df.columns and end_col in df.columns:
+                        # Ensure datetime
+                        df[start_col] = pd.to_datetime(df[start_col], errors='coerce')
+                        df[end_col] = pd.to_datetime(df[end_col], errors='coerce')
+                        
+                        # Calculate minutes
+                        df[dur_name] = (df[end_col] - df[start_col]).dt.total_seconds() / 60
+                        # Round to 1 decimal
+                        df[dur_name] = df[dur_name].round(1)
+
+                # Column translation mapping
+                col_map = {
+                    'create_time': '创建时间',
+                    'production_date': '日期',
+                    'work_order_no': '工单号',
+                    'round_no': '排次',
+                    'shift_mark': '班次标志',
+                    'shift_name': '班次',
+                    'team_name': '班组',
+                    'jiupei_qty': '酒醅',
+                    'grain_qty': '粉粮',
+                    'husk_qty': '稻壳',
+                    'pot_height': '高度',
+                    'pot_layers': '层数',
+                    'pressure': '压力',
+                    'pot_no': '甑号',
+                    'zaopei_type': '类型',
+                    'zaopei_category': '大类',
+                    'k1': 'K1',
+                    'k2': 'K2',
+                    'l1': 'L1',
+                    'l2': 'L2',
+                    'z': 'Z',
+                    'kl_coefficient': 'KLCoefficient',
+                    's12': 'S12',
+                    's3': 'S3',
+                    's4': 'S4',
+                    'efficiency': '装甑效率',
+                    'workshop_name': '车间',
+                    'group_name': '小组',
+                    'line_name': '产线',
+                    'production_pot_no': '生产甑号',
+                    'line_code': '产线编号',
+                    'team_group_id': '班组小组ID',
+                    'team_id': '班组ID',
+                    'workshop_code': '车间编号',
+                    'ingredient_start_time': '配料开始时间',
+                    'ingredient_end_time': '配料结束时间',
+                    'load_start_time': '装甑开始时间',
+                    'load_end_time': '装甑结束时间',
+                    'head_start_time': '酒头开始时间',
+                    'head_end_time': '酒头结束时间',
+                    'level1_start_time': '一级酒开始时间',
+                    'level1_end_time': '一级酒结束时间',
+                    'level2_start_time': '二级酒开始时间',
+                    'level2_end_time': '二级酒结束时间',
+                    'level3_start_time': '三级酒开始时间',
+                    'level3_end_time': '三级酒结束时间',
+                    'tail_start_time': '酒尾开始时间',
+                    'tail_end_time': '酒尾结束时间',
+                    'steam_start_time': '蒸煮开始时间',
+                    'steam_end_time': '蒸煮结束时间',
+                    'water_start_time': '打量水开始时间',
+                    'water_end_time': '打量水结束时间',
+                    'stew_start_time': '焖料开始时间',
+                    'stew_end_time': '焖料结束时间',
+                    'steam_round_start_time': '圆汽开始时间',
+                    'steam_round_end_time': '圆汽结束时间'
+                }
+                
+                # Apply renaming
+                df_display = df.rename(columns=col_map)
+                
+                st.dataframe(df_display, use_container_width=True)
+            else:
+                st.info("没有找到符合条件的数据。")
+
+    elif analysis_type == "窖池数据管理":
+        st.info("窖池数据管理模块正在开发中...")
+
     else:
         st.info("更多分析模块即将上线...")
 

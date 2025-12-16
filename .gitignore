@@ -133,3 +133,4 @@ cython_debug/
 
 # Data files
 data/
+!src/data/

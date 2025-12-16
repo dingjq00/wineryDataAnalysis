@@ -719,3 +719,23 @@ def get_all_quality_comments(db_url):
     except Exception as e:
         print(f"Error fetching comments: {e}")
         return []
+
+def get_sorted_workshops(db_url):
+    """Fetch workshops sorted by custom display_order"""
+    engine = create_engine(db_url)
+    try:
+        # Priority: explicit order. If not in sorting table, show at end.
+        query = text("""
+            SELECT workshop_name 
+            FROM workshop_sorting 
+            ORDER BY display_order ASC
+        """)
+        with engine.connect() as conn:
+             result = conn.execute(query)
+             rows = [row[0] for row in result]
+             
+        # Fallback: if sorting table empty (unlikely), return empty to trigger fallback
+        return rows
+    except Exception as e:
+        print(f"Error fetching sorted workshops: {e}")
+        return []
